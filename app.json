@@ -26,11 +26,17 @@
     "plugins": [
       "expo-router",
       [
+        "expo-image-picker",
+        {
+          "photosPermission": "Izinkan SmartTrashApp memilih foto untuk foto profil petugas."
+        }
+      ],
+      [
         "expo-splash-screen",
         {
-          "backgroundColor": "#208AEF",
-          "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "backgroundColor": "#0B1932",
+          "image": "./assets/images/smarttrash-logo-transparent.png",
+          "imageWidth": 180
         }
       ]
     ],
