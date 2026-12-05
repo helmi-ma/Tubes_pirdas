@@ -148,25 +148,26 @@ function mapSupabasePetugas(row) {
   };
 }
 
-function LiveSensorPreview({
-  sensorId,
+function BinSizePreview({
+  binId,
+  heightCm,
   percentage,
   location,
   hasData,
   hasBinDepth,
-  hasDistanceReading,
   connectionStatus,
   connectionError,
   onPress,
   cardWidth,
-  isActive,
 }) {
   const safePercentage = Math.max(0, Math.min(100, Number(percentage) || 0));
   const isFull = safePercentage >= 90;
+  const fillHeight = useRef(new Animated.Value(safePercentage)).current;
+  const waveProgress = useRef(new Animated.Value(0)).current;
   const isConnected = connectionStatus === 'connected' && hasData;
-  const displayedSensorId = sensorId || 'tong_01';
+  const displayedBinId = binId || 'tong_01';
   const statusLabel = {
-    connected: hasData ? 'LIVE' : 'NO DATA',
+    connected: hasData ? 'ONLINE' : 'NO DATA',
     connecting: 'SYNC',
     error: 'ERROR',
     demo: 'DEMO',
@@ -174,18 +175,22 @@ function LiveSensorPreview({
   const statusHint = {
     connected: hasData
       ? !hasBinDepth
-        ? 'Isi tinggi tong sampah (cm) di Supabase'
-        : !hasDistanceReading
-          ? 'Menunggu pembacaan jarak_cm dari sensor'
-          : 'Terhubung ke Supabase'
-      : `Data ${displayedSensorId} belum tersedia di Supabase`,
+        ? 'Ukuran tong belum diatur'
+        : 'Ukuran dimasukkan manual'
+      : `Data ${displayedBinId} belum tersedia di Supabase`,
     connecting: 'Menghubungkan Supabase...',
     error: `Supabase: ${connectionError || 'koneksi gagal'}`,
     demo: 'Mode demo',
   }[connectionStatus];
-  const fillHeight = useRef(new Animated.Value(safePercentage)).current;
-  const waveProgress = useRef(new Animated.Value(0)).current;
-  const lidOpacity = useRef(new Animated.Value(1)).current;
+  const animatedFillHeight = fillHeight.interpolate({
+    inputRange: [0, 100],
+    outputRange: [0, 124],
+  });
+  const fillColor = safePercentage >= 90 ? '#E53935' : '#3B82F6';
+  const waveTranslateX = waveProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-14, 14],
+  });
 
   useEffect(() => {
     Animated.timing(fillHeight, {
@@ -196,52 +201,30 @@ function LiveSensorPreview({
   }, [fillHeight, safePercentage]);
 
   useEffect(() => {
-    if (!isActive) return undefined;
-
-    const waveAnimation = Animated.loop(
-      Animated.timing(waveProgress, {
-        toValue: 1,
-        duration: 1800,
-        useNativeDriver: true,
-      })
-    );
-    waveAnimation.start();
-    return () => waveAnimation.stop();
-  }, [isActive, waveProgress]);
-
-  useEffect(() => {
-    if (!isFull || !isActive) {
-      lidOpacity.setValue(1);
+    if (!isFull) {
+      waveProgress.setValue(0);
       return undefined;
     }
 
-    const lidAnimation = Animated.loop(
+    const waveAnimation = Animated.loop(
       Animated.sequence([
-        Animated.timing(lidOpacity, {
-          toValue: 0.55,
-          duration: 700,
+        Animated.timing(waveProgress, {
+          toValue: 1,
+          duration: 1800,
+          easing: Easing.inOut(Easing.sin),
           useNativeDriver: true,
         }),
-        Animated.timing(lidOpacity, {
-          toValue: 1,
-          duration: 700,
+        Animated.timing(waveProgress, {
+          toValue: 0,
+          duration: 1800,
+          easing: Easing.inOut(Easing.sin),
           useNativeDriver: true,
         }),
       ])
     );
-    lidAnimation.start();
-    return () => lidAnimation.stop();
-  }, [isActive, isFull, lidOpacity]);
-
-  const animatedFillHeight = fillHeight.interpolate({
-    inputRange: [0, 100],
-    outputRange: [0, 124],
-  });
-  const waveTranslateX = waveProgress.interpolate({
-    inputRange: [0, 1],
-    outputRange: [-14, 14],
-  });
-  const fillColor = isFull ? '#E53935' : '#3B82F6';
+    waveAnimation.start();
+    return () => waveAnimation.stop();
+  }, [isFull, waveProgress]);
 
   return (
     <TouchableOpacity
@@ -249,13 +232,13 @@ function LiveSensorPreview({
       onPress={onPress}
       activeOpacity={0.85}
       accessibilityRole="button"
-      accessibilityLabel={`Pantau kapasitas ${displayedSensorId}`}
+      accessibilityLabel={`Ukuran tong ${displayedBinId}`}
     >
       <View style={styles.sensorCardHeader}>
         <View style={styles.sensorCardTitleGroup}>
-          <Text style={styles.sensorCardTitle}>Live Sensor Preview</Text>
+          <Text style={styles.sensorCardTitle}>Ukuran Tong</Text>
           <Text style={styles.sensorCardSubtitle}>
-            Sensor: {displayedSensorId}
+            ID tong: {displayedBinId}
           </Text>
         </View>
         <View
@@ -280,15 +263,9 @@ function LiveSensorPreview({
 
       <View style={styles.sensorPreviewBody}>
         <View style={styles.sensorVisual}>
-          <Animated.View
-            style={[
-              styles.sensorLid,
-              { opacity: isFull ? lidOpacity : 1 },
-              isFull && styles.sensorLidAlert,
-            ]}
-          >
+          <View style={styles.sensorLid}>
             <View style={styles.sensorLidHandle} />
-          </Animated.View>
+          </View>
           <View style={styles.sensorCan}>
             <View style={styles.sensorLiquidArea}>
               <Animated.View
@@ -297,21 +274,26 @@ function LiveSensorPreview({
                   { height: animatedFillHeight, backgroundColor: fillColor },
                 ]}
               >
-                <Animated.View
-                  style={[
-                    styles.sensorWave,
-                    { transform: [{ translateX: waveTranslateX }] },
-                  ]}
-                />
-                <Animated.View
-                  style={[
-                    styles.sensorWaveSecondary,
-                    {
-                      backgroundColor: fillColor,
-                      transform: [{ translateX: Animated.multiply(waveTranslateX, -1) }],
-                    },
-                  ]}
-                />
+                {isFull ? (
+                  <>
+                    <Animated.View
+                      style={[
+                        styles.sensorWave,
+                        { transform: [{ translateX: waveTranslateX }] },
+                      ]}
+                    />
+                    <Animated.View
+                      style={[
+                        styles.sensorWaveSecondary,
+                        {
+                          transform: [
+                            { translateX: Animated.multiply(waveTranslateX, -1) },
+                          ],
+                        },
+                      ]}
+                    />
+                  </>
+                ) : null}
               </Animated.View>
             </View>
             <View style={styles.sensorCanRibLeft} />
@@ -320,21 +302,19 @@ function LiveSensorPreview({
         </View>
 
         <View style={styles.sensorControls}>
-          <Text style={[styles.sensorPercentage, isFull && styles.sensorPercentageAlert]}>
-            {safePercentage}%
+          <Text style={styles.sensorSizeValue}>
+            {hasBinDepth ? `${heightCm} cm` : 'Belum diisi'}
           </Text>
           <Text style={styles.sensorLocation} numberOfLines={2}>
-            {location || 'Sensor utama'}
+            {location || 'Lokasi belum diatur'}
           </Text>
-          <Text style={styles.sensorCapacityLabel}>
-            {isFull ? 'Kapasitas hampir penuh' : 'Kapasitas terpantau'}
+          <Text style={styles.sensorSizeLabel}>
+            Tinggi total · terisi {safePercentage}%
           </Text>
           <Text
             style={[
               styles.sensorModeHint,
-              hasData &&
-                (!hasBinDepth || !hasDistanceReading) &&
-                styles.sensorModeHintWarning,
+              hasData && !hasBinDepth && styles.sensorModeHintWarning,
             ]}
             numberOfLines={2}
           >
@@ -1335,6 +1315,7 @@ export default function App() {
   const [isAddBinModalOpen, setIsAddBinModalOpen] = useState(false);
   const [newBinLocation, setNewBinLocation] = useState('');
   const [newBinDepth, setNewBinDepth] = useState('');
+  const [editingBinSize, setEditingBinSize] = useState(null);
   const [isAddingBin, setIsAddingBin] = useState(false);
   const [addBinError, setAddBinError] = useState('');
   const [pendingDeleteBin, setPendingDeleteBin] = useState(null);
@@ -2141,10 +2122,65 @@ export default function App() {
   };
 
   const openAddBinModal = () => {
+    setEditingBinSize(null);
     setNewBinLocation('');
     setNewBinDepth('');
     setAddBinError('');
     setIsAddBinModalOpen(true);
+  };
+
+  const openBinSizeModal = (bin) => {
+    setEditingBinSize({ id: bin.id, lokasi: bin.lokasi });
+    setNewBinDepth(
+      bin.tinggi_tong_cm === null || bin.tinggi_tong_cm === undefined
+        ? ''
+        : String(bin.tinggi_tong_cm)
+    );
+    setAddBinError('');
+    setIsAddBinModalOpen(true);
+  };
+
+  const updateTongBinSize = async () => {
+    if (!editingBinSize || isAddingBin) return;
+
+    const depthValue = newBinDepth.trim().replace(',', '.');
+    const depthCm = Number(depthValue);
+    if (!depthValue || !Number.isFinite(depthCm) || depthCm <= 0) {
+      setAddBinError('Ukuran tinggi tong harus diisi dalam cm.');
+      return;
+    }
+    if (!isAuthenticated) {
+      setAddBinError('Sesi login tidak tersedia untuk mengubah ukuran tong.');
+      return;
+    }
+
+    setIsAddingBin(true);
+    setAddBinError('');
+    try {
+      const { data, error } = await supabase
+        .from('tong_sampah')
+        .update({ tinggi_tong_cm: depthCm })
+        .eq('id', editingBinSize.id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      if (!data) throw new Error('Ukuran tong tidak dikembalikan Supabase.');
+
+      setBins((currentBins) =>
+        currentBins.map((bin) =>
+          bin.id === editingBinSize.id
+            ? mapSupabaseBin(data, currentBins)
+            : bin
+        )
+      );
+      setIsAddBinModalOpen(false);
+      setEditingBinSize(null);
+    } catch (error) {
+      setAddBinError(formatError(error));
+    } finally {
+      setIsAddingBin(false);
+    }
   };
 
   const addTongBin = async () => {
@@ -2156,7 +2192,7 @@ export default function App() {
       return;
     }
     if (!depthValue || !Number.isFinite(depthCm) || depthCm <= 0) {
-      setAddBinError('Kedalaman sensor ke dasar tong harus diisi dalam cm.');
+      setAddBinError('Ukuran tinggi tong harus diisi dalam cm.');
       return;
     }
     if (isAddingBin) return;
@@ -2342,25 +2378,17 @@ export default function App() {
 
   useEffect(() => {
     const lastSensorIndex = sensorCards.length - 1;
-    const currentIndex = Math.min(activeSensorIndexRef.current, lastSensorIndex);
+    const previousIndex = activeSensorIndexRef.current;
+    const currentIndex = Math.min(previousIndex, lastSensorIndex);
     activeSensorIndexRef.current = currentIndex;
     setActiveSensorIndex((index) => Math.min(index, lastSensorIndex));
 
-    if (sensorCards.length <= 1 || currentScreen !== 'Dashboard') {
-      return undefined;
-    }
-
-    const intervalId = setInterval(() => {
-      const nextIndex = (activeSensorIndexRef.current + 1) % sensorCards.length;
-      activeSensorIndexRef.current = nextIndex;
-      setActiveSensorIndex(nextIndex);
+    if (currentIndex !== previousIndex) {
       sensorCarouselRef.current?.scrollTo({
-        x: nextIndex * sensorCardWidth,
-        animated: true,
+        x: currentIndex * sensorCardWidth,
+        animated: false,
       });
-    }, 5000);
-
-    return () => clearInterval(intervalId);
+    }
   }, [currentScreen, sensorCardWidth, sensorCards.length]);
 
   // ==========================================================================
@@ -2401,20 +2429,19 @@ export default function App() {
                 );
               }}
             >
-              {sensorCards.map((sensor, index) => (
-                <LiveSensorPreview
+              {sensorCards.map((sensor) => (
+                <BinSizePreview
                   key={sensor.id}
-                  sensorId={sensor.id}
+                  binId={sensor.id}
                   hasData={bins.length > 0}
                   hasBinDepth={sensor.hasBinDepth}
-                  hasDistanceReading={sensor.hasDistanceReading}
+                  heightCm={sensor.tinggi_tong_cm}
                   percentage={sensor.persentase}
                   location={sensor.lokasi}
                   connectionStatus={connectionStatus}
                   connectionError={connectionError}
                   onPress={openReminderScreen}
                   cardWidth={sensorCardWidth}
-                  isActive={index === selectedSensorIndex}
                 />
               ))}
             </ScrollView>
@@ -2817,6 +2844,19 @@ export default function App() {
                           {item.lokasi}
                         </Text>
                         <TouchableOpacity
+                          style={styles.binEditButton}
+                          onPress={() => openBinSizeModal(item)}
+                          activeOpacity={0.75}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Edit tinggi tong ${item.lokasi}`}
+                        >
+                          <Ionicons
+                            name="create-outline"
+                            size={16}
+                            color="#0A1D6E"
+                          />
+                        </TouchableOpacity>
+                        <TouchableOpacity
                           style={styles.binDeleteButton}
                           onPress={() => requestDeleteBin(item)}
                           activeOpacity={0.75}
@@ -2937,37 +2977,44 @@ export default function App() {
               <View style={styles.confirmIcon}>
                 <Ionicons name="add" size={26} color="#0A1D6E" />
               </View>
-              <Text style={styles.confirmTitle}>Tambah Tong Sampah</Text>
-              <Text style={styles.confirmMessage}>
-                Isi nama lokasi dan kedalaman sensor ke dasar tong saat kosong
-                dalam cm. ID tong dibuat otomatis.
+              <Text style={styles.confirmTitle}>
+                {editingBinSize ? 'Ubah Ukuran Tong' : 'Tambah Tong Sampah'}
               </Text>
-              <TextInput
-                style={styles.binFormInput}
-                value={newBinLocation}
-                onChangeText={setNewBinLocation}
-                placeholder="Contoh: Rumah"
-                placeholderTextColor="#8A94A6"
-                autoCapitalize="words"
-                maxLength={80}
-                editable={!isAddingBin}
-                returnKeyType="next"
-                onSubmitEditing={() => newBinDepthInputRef.current?.focus()}
-                accessibilityLabel="Nama lokasi tong sampah"
-              />
+              <Text style={styles.confirmMessage}>
+                {editingBinSize
+                  ? `Masukkan tinggi total tong "${editingBinSize.lokasi}" dalam cm.`
+                  : 'Isi nama lokasi dan tinggi total tong dalam cm. Ukuran dimasukkan secara manual, bukan dari sensor. ID tong dibuat otomatis.'}
+              </Text>
+              {!editingBinSize ? (
+                <TextInput
+                  style={styles.binFormInput}
+                  value={newBinLocation}
+                  onChangeText={setNewBinLocation}
+                  placeholder="Contoh: Rumah"
+                  placeholderTextColor="#8A94A6"
+                  autoCapitalize="words"
+                  maxLength={80}
+                  editable={!isAddingBin}
+                  returnKeyType="next"
+                  onSubmitEditing={() => newBinDepthInputRef.current?.focus()}
+                  accessibilityLabel="Nama lokasi tong sampah"
+                />
+              ) : null}
               <TextInput
                 ref={newBinDepthInputRef}
                 style={styles.binFormInput}
                 value={newBinDepth}
                 onChangeText={setNewBinDepth}
-                placeholder="Kedalaman sensor ke dasar (cm)"
+                placeholder="Tinggi tong sampah (cm)"
                 placeholderTextColor="#8A94A6"
                 keyboardType="decimal-pad"
                 maxLength={8}
                 editable={!isAddingBin}
                 returnKeyType="done"
-                onSubmitEditing={addTongBin}
-                accessibilityLabel="Kedalaman sensor ke dasar tong dalam sentimeter"
+                onSubmitEditing={
+                  editingBinSize ? updateTongBinSize : addTongBin
+                }
+                accessibilityLabel="Tinggi tong sampah dalam sentimeter"
               />
               {addBinError ? (
                 <Text style={styles.confirmError}>{addBinError}</Text>
@@ -2986,10 +3033,14 @@ export default function App() {
                     isAddingBin && styles.confirmSubmitDisabled,
                   ]}
                   disabled={isAddingBin}
-                  onPress={addTongBin}
+                  onPress={editingBinSize ? updateTongBinSize : addTongBin}
                 >
                   <Text style={styles.confirmSubmitText}>
-                    {isAddingBin ? 'Menyimpan...' : 'Tambah'}
+                    {isAddingBin
+                      ? 'Menyimpan...'
+                      : editingBinSize
+                        ? 'Simpan'
+                        : 'Tambah'}
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -4021,9 +4072,6 @@ const styles = StyleSheet.create({
     marginBottom: 4,
     zIndex: 1,
   },
-  sensorLidAlert: {
-    backgroundColor: '#E53935',
-  },
   sensorLidHandle: {
     width: 24,
     height: 3,
@@ -4056,27 +4104,28 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    overflow: 'hidden',
+    borderTopLeftRadius: 10,
+    borderTopRightRadius: 10,
     borderBottomLeftRadius: 17,
     borderBottomRightRadius: 17,
   },
   sensorWave: {
     position: 'absolute',
-    top: -5,
-    left: -8,
-    width: 112,
-    height: 12,
-    borderRadius: 8,
-    backgroundColor: 'rgba(255, 255, 255, 0.55)',
+    top: -8,
+    left: -28,
+    width: 140,
+    height: 19,
+    borderRadius: 70,
+    backgroundColor: 'rgba(255, 255, 255, 0.24)',
   },
   sensorWaveSecondary: {
     position: 'absolute',
-    top: -2,
-    left: -8,
-    width: 112,
-    height: 10,
-    borderRadius: 8,
-    opacity: 0.22,
+    top: -5,
+    left: -18,
+    width: 130,
+    height: 15,
+    borderRadius: 65,
+    backgroundColor: 'rgba(255, 255, 255, 0.12)',
   },
   sensorCanRibLeft: {
     position: 'absolute',
@@ -4099,21 +4148,20 @@ const styles = StyleSheet.create({
     minWidth: 0,
     justifyContent: 'center',
   },
-  sensorPercentage: {
+  sensorSizeValue: {
     color: '#0A1D6E',
-    fontSize: 32,
-    lineHeight: 38,
+    fontSize: 13,
+    lineHeight: 18,
     fontWeight: 'bold',
   },
-  sensorPercentageAlert: { color: '#E53935' },
   sensorLocation: {
     color: '#1A2138',
-    fontSize: 12,
-    lineHeight: 16,
+    fontSize: 14,
+    lineHeight: 18,
     fontWeight: '600',
     marginTop: 2,
   },
-  sensorCapacityLabel: {
+  sensorSizeLabel: {
     color: '#6E7A94',
     fontSize: 10,
     marginTop: 3,
@@ -4244,6 +4292,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: '#FDECEA',
+    borderRadius: 9,
+    marginLeft: 5,
+    flexShrink: 0,
+  },
+  binEditButton: {
+    width: 30,
+    height: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#E8EEF7',
     borderRadius: 9,
     marginLeft: 5,
     flexShrink: 0,

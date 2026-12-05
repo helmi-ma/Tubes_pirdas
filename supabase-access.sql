@@ -12,7 +12,7 @@ revoke all privileges on table public.tong_sampah from anon, authenticated, publ
 grant usage on schema public to authenticated;
 grant select on table public.tong_sampah to authenticated;
 grant insert, delete on table public.tong_sampah to authenticated;
-grant update (persentase, status_penuh, last_update, jarak_cm)
+grant update (persentase, status_penuh, last_update, jarak_cm, tinggi_tong_cm)
   on table public.tong_sampah
   to authenticated;
 grant update (petugas)
