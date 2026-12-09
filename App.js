@@ -1372,7 +1372,7 @@ export default function App() {
     currentScreen === 'Profile' ||
     isSubScreenClosing;
   const wifiDeviceBin = bins.find((bin) => bin.id === WIFI_DEVICE_ID);
-  const wifiDeviceLastUpdate = wifiDeviceBin?.last_update ?? null;
+  const wifiDeviceLastUpdate = wifiDeviceBin?.lastUpdate ?? null;
 
   const openWifiSetup = () => {
     setWifiScreenMode('menu');
@@ -3535,36 +3535,8 @@ export default function App() {
                   accessibilityRole="button"
                 >
                   <Ionicons name="wifi-outline" size={21} color="#0A1D6E" />
-                  <Text style={styles.wifiMenuButtonText}>Hubungkan Wi-Fi</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.wifiMenuButton}
-                  onPress={openDeviceSettings}
-                  activeOpacity={0.85}
-                  accessibilityRole="button"
-                >
-                  <Ionicons
-                    name="swap-horizontal-outline"
-                    size={21}
-                    color="#0A1D6E"
-                  />
                   <Text style={styles.wifiMenuButtonText}>
-                    Ganti Jaringan Wi-Fi
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.wifiMenuButton}
-                  onPress={() => openConfigPortal()}
-                  activeOpacity={0.85}
-                  accessibilityRole="button"
-                >
-                  <Ionicons
-                    name="settings-outline"
-                    size={21}
-                    color="#0A1D6E"
-                  />
-                  <Text style={styles.wifiMenuButtonText}>
-                    Buka Portal Konfigurasi
+                    Hubungkan / Ganti Wi-Fi
                   </Text>
                 </TouchableOpacity>
                 <TouchableOpacity
@@ -3597,15 +3569,17 @@ export default function App() {
               >
                 <View style={styles.wifiSetupCard}>
                   <Text style={styles.wifiSetupCardTitle}>
-                    Hubungkan HP ke hotspot alat
+                    Hubungkan atau ganti jaringan Wi-Fi
                   </Text>
                   <Text style={styles.wifiSetupInfo}>
-                    Buka Pengaturan Wi-Fi HP, pilih{' '}
+                    Untuk menghubungkan alat, sambungkan HP ke hotspot{' '}
                     <Text style={styles.wifiSetupEmphasis}>
                       SmartTrashBin-Setup
                     </Text>
-                    , lalu kembali ke aplikasi. Setelah tersambung, buka portal
-                    konfigurasi perangkat.
+                    , lalu buka portal konfigurasi. Jika alat sudah tersambung
+                    dan ingin mengganti jaringan, buka halaman perangkat Wemos
+                    terlebih dahulu, tekan Ganti Jaringan, lalu sambungkan HP
+                    ke hotspot yang muncul.
                   </Text>
                   <TouchableOpacity
                     style={styles.wifiMenuButton}
@@ -3623,6 +3597,21 @@ export default function App() {
                     </Text>
                   </TouchableOpacity>
                   <TouchableOpacity
+                    style={styles.wifiMenuButton}
+                    onPress={openDeviceSettings}
+                    activeOpacity={0.85}
+                    accessibilityRole="button"
+                  >
+                    <Ionicons
+                      name="swap-horizontal-outline"
+                      size={20}
+                      color="#0A1D6E"
+                    />
+                    <Text style={styles.wifiMenuButtonText}>
+                      Buka Halaman Perangkat
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
                     style={styles.wifiPrimaryButton}
                     onPress={openConfigPortal}
                     activeOpacity={0.85}
@@ -3633,10 +3622,23 @@ export default function App() {
                     </Text>
                   </TouchableOpacity>
                   <Text style={styles.wifiSetupInfo}>
-                    Portal dapat tertutup setelah 180 detik. Perangkat mencoba
-                    ulang koneksi setiap 30 detik.
+                    Di portal, pilih jaringan dan simpan. Untuk perubahan
+                    jaringan, sambungkan HP ke SmartTrashBin-Setup sebelum
+                    membuka portal. Portal aktif maksimal 180 detik dan
+                    perangkat mencoba ulang koneksi setiap 30 detik.
                   </Text>
                 </View>
+                <TouchableOpacity
+                  style={styles.wifiBackButton}
+                  onPress={() => setWifiScreenMode('menu')}
+                  activeOpacity={0.85}
+                  accessibilityRole="button"
+                  accessibilityLabel="Kembali ke menu Pengaturan Wi-Fi"
+                >
+                  <Text style={styles.wifiBackButtonText}>
+                    Kembali ke Pengaturan Wi-Fi
+                  </Text>
+                </TouchableOpacity>
               </ScrollView>
             ) : (
               <View style={styles.wifiWebViewContainer}>
