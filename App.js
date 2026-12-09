@@ -11,6 +11,7 @@ import {
   SafeAreaView,
   StatusBar,
   Platform,
+  Linking,
   AppState,
   Alert,
   Modal,
@@ -68,9 +69,9 @@ Notifications.setNotificationHandler({
 
 function mapSupabaseBin(row, currentBins = []) {
   const fallback = currentBins.find((bin) => bin.id === String(row.id)) || {};
-  const rawDepth = Object.prototype.hasOwnProperty.call(row, 'tinggi_tong_cm')
-    ? row.tinggi_tong_cm
-    : fallback.tinggi_tong_cm;
+  const rawDepth =
+    row.tinggi_tong_cm ??
+    fallback.tinggi_tong_cm;
   const rawDistance = Object.prototype.hasOwnProperty.call(row, 'jarak_cm')
     ? row.jarak_cm
     : fallback.jarak_cm;
@@ -97,6 +98,7 @@ function mapSupabaseBin(row, currentBins = []) {
     ...fallback,
     ...row,
     id: String(row.id),
+    tinggi_tong_cm: rawDepth,
     persentase: Number.isFinite(rawPercentage)
       ? Math.max(0, Math.min(100, rawPercentage))
       : 0,
@@ -110,7 +112,9 @@ function mapSupabaseBin(row, currentBins = []) {
 }
 
 function getNextTongId(bins) {
-  const existingIds = new Set(bins.map((bin) => String(bin.id)));
+  const existingIds = new Set(
+    bins.map((bin) => String(bin.id).toLowerCase())
+  );
   const lastNumber = bins.reduce((largest, bin) => {
     const match = /^tong_(\d+)$/i.exec(String(bin.id));
     return match ? Math.max(largest, Number(match[1])) : largest;
@@ -118,7 +122,7 @@ function getNextTongId(bins) {
 
   let nextNumber = lastNumber + 1;
   let candidate = `tong_${String(nextNumber).padStart(2, '0')}`;
-  while (existingIds.has(candidate)) {
+  while (existingIds.has(candidate.toLowerCase())) {
     nextNumber += 1;
     candidate = `tong_${String(nextNumber).padStart(2, '0')}`;
   }
@@ -1272,6 +1276,7 @@ function SupabaseLoginScreen({
 export default function App() {
   const { width: screenWidth } = useWindowDimensions();
   const [bins, setBins] = useState([]);
+  const [hasLoadedBins, setHasLoadedBins] = useState(false);
   const [activeSensorIndex, setActiveSensorIndex] = useState(0);
   const activeSensorIndexRef = useRef(0);
   const sensorCarouselRef = useRef(null);
@@ -1322,6 +1327,20 @@ export default function App() {
   const [isDeletingBin, setIsDeletingBin] = useState(false);
   const [deleteBinError, setDeleteBinError] = useState('');
   const [reminderBinId, setReminderBinId] = useState(null);
+  const [isWifiSetupOpen, setIsWifiSetupOpen] = useState(false);
+  const [wifiDeviceStatus, setWifiDeviceStatus] = useState('disconnected');
+  const [isCheckingWifiDevice, setIsCheckingWifiDevice] = useState(false);
+  const [wifiBinId, setWifiBinId] = useState('');
+  const [wifiBinLocation, setWifiBinLocation] = useState('');
+  const [wifiBinHeight, setWifiBinHeight] = useState('60');
+  const [wifiSsid, setWifiSsid] = useState('');
+  const [wifiPassword, setWifiPassword] = useState('');
+  const [isWifiPasswordVisible, setIsWifiPasswordVisible] = useState(false);
+  const [isSendingWifiConfig, setIsSendingWifiConfig] = useState(false);
+  const [wifiSetupError, setWifiSetupError] = useState('');
+  const [wifiSetupNotice, setWifiSetupNotice] = useState('');
+  const [pendingSyncBin, setPendingSyncBin] = useState(null);
+  const pendingSyncAttemptRef = useRef(false);
   const sidebarWidth = Math.min(screenWidth * 0.9, 380);
   const notifiedBinsRef = useRef({}); // Mencegah spam notifikasi berulang untuk tong yang sama
   const newBinDepthInputRef = useRef(null);
@@ -1340,6 +1359,125 @@ export default function App() {
     currentScreen === 'Reminder' ||
     currentScreen === 'Profile' ||
     isSubScreenClosing;
+
+  const openWifiSetup = () => {
+    setWifiBinId(hasLoadedBins ? getNextTongId(bins) : '');
+    setWifiBinLocation('');
+    setWifiBinHeight('60');
+    setWifiSsid('');
+    setWifiPassword('');
+    setIsWifiPasswordVisible(false);
+    setWifiDeviceStatus('disconnected');
+    setWifiSetupError('');
+    setWifiSetupNotice('');
+    setIsWifiSetupOpen(true);
+  };
+
+  const checkWifiDevice = async () => {
+    if (isCheckingWifiDevice) return;
+    setIsCheckingWifiDevice(true);
+    setWifiDeviceStatus('checking');
+    setWifiSetupError('');
+    try {
+      const response = await fetch('http://192.168.4.1/ping');
+      if (!response.ok) {
+        throw new Error(`Perangkat merespons dengan status ${response.status}.`);
+      }
+      setWifiDeviceStatus('connected');
+    } catch (error) {
+      setWifiDeviceStatus('disconnected');
+      setWifiSetupError(
+        `Perangkat belum merespons. Pastikan HP terhubung ke SmartTrash-Setup. ${formatError(error)}`
+      );
+    } finally {
+      setIsCheckingWifiDevice(false);
+    }
+  };
+
+  const submitWifiSetup = async () => {
+    if (isSendingWifiConfig) return;
+    const binId = wifiBinId.trim();
+    const location = wifiBinLocation.trim();
+    const ssid = wifiSsid.trim();
+    const pass = wifiPassword;
+    const heightCm = Number(wifiBinHeight.trim().replace(',', '.'));
+
+    if (wifiDeviceStatus !== 'connected') {
+      setWifiSetupError('Periksa koneksi hotspot alat sebelum mengirim konfigurasi.');
+      return;
+    }
+    if (!hasLoadedBins) {
+      setWifiSetupError(
+        'Daftar tong belum selesai dimuat. Muat ulang data sebelum mendaftarkan perangkat agar ID tidak menimpa tong lain.'
+      );
+      return;
+    }
+    if (!binId || !location || !ssid || !pass) {
+      setWifiSetupError('ID, lokasi, nama Wi-Fi, dan password wajib diisi.');
+      return;
+    }
+    if (bins.some((bin) => bin.id.toLowerCase() === binId.toLowerCase())) {
+      setWifiSetupError(`ID perangkat "${binId}" sudah terdaftar.`);
+      return;
+    }
+    if (!Number.isFinite(heightCm) || heightCm <= 0) {
+      setWifiSetupError('Tinggi tong harus berupa angka lebih besar dari 0.');
+      return;
+    }
+    if (pendingSyncBin) {
+      setWifiSetupError(
+        `Sinkronisasi ${pendingSyncBin.id} masih menunggu internet. Selesaikan sinkronisasi itu sebelum menambahkan tong lain.`
+      );
+      return;
+    }
+    if (!isAuthenticated) {
+      setWifiSetupError('Sesi login tidak tersedia untuk mendaftarkan tong.');
+      return;
+    }
+
+    setIsSendingWifiConfig(true);
+    setWifiSetupError('');
+    setWifiSetupNotice('');
+    try {
+      const configUrl =
+        `http://192.168.4.1/config?ssid=${encodeURIComponent(ssid)}` +
+        `&pass=${encodeURIComponent(pass)}` +
+        `&id=${encodeURIComponent(binId)}` +
+        `&tinggi=${encodeURIComponent(String(heightCm))}`;
+      const response = await fetch(configUrl, { method: 'GET' });
+      if (!response.ok) {
+        throw new Error(`Perangkat menolak konfigurasi (HTTP ${response.status}).`);
+      }
+
+      setPendingSyncBin({
+        id: binId,
+        lokasi: location,
+        petugas:
+          petugasProfile?.nama || authSession?.user?.email || 'Belum ditentukan',
+        persentase: 0,
+        status_penuh: false,
+        last_update: 'Baru saja',
+        jarak_cm: null,
+        tinggi_tong_cm: heightCm,
+      });
+      setWifiSetupNotice(
+        `Konfigurasi ${binId} diterima alat. Data akan disimpan otomatis saat HP kembali terhubung ke internet.`
+      );
+      setWifiDeviceStatus('disconnected');
+    } catch (error) {
+      setWifiSetupError(`Gagal mengirim konfigurasi: ${formatError(error)}`);
+    } finally {
+      setIsSendingWifiConfig(false);
+    }
+  };
+
+  const openPhoneWifiSettings = async () => {
+    try {
+      await Linking.openSettings();
+    } catch (error) {
+      setWifiSetupError(`Pengaturan perangkat tidak dapat dibuka: ${formatError(error)}`);
+    }
+  };
 
   useEffect(() => {
     if (!supabase) {
@@ -1580,6 +1718,7 @@ export default function App() {
       if (error) throw error;
       setIsSidebarOpen(false);
       setBins([]);
+      setHasLoadedBins(false);
       setConnectionStatus('connecting');
       setConnectionError('');
     } catch (error) {
@@ -1828,6 +1967,7 @@ export default function App() {
     let active = true;
     let isSubscribed = false;
     let fetchFailed = false;
+    setHasLoadedBins(false);
     setConnectionStatus('connecting');
 
     const loadBins = async () => {
@@ -1841,6 +1981,7 @@ export default function App() {
         if (error) throw error;
 
         fetchFailed = false;
+        setHasLoadedBins(true);
         setBins((currentBins) =>
           (data || []).map((row) => mapSupabaseBin(row, currentBins))
         );
@@ -1907,6 +2048,60 @@ export default function App() {
       void supabase.removeChannel(channel);
     };
   }, [isAuthenticated, binsRefreshKey]);
+
+  useEffect(() => {
+    if (isWifiSetupOpen && hasLoadedBins && !wifiBinId) {
+      setWifiBinId(getNextTongId(bins));
+    }
+  }, [bins, hasLoadedBins, isWifiSetupOpen, wifiBinId]);
+
+  useEffect(() => {
+    if (!pendingSyncBin || !supabase || !isAuthenticated) return undefined;
+
+    let active = true;
+    const syncPendingBin = async () => {
+      if (pendingSyncAttemptRef.current) return;
+      pendingSyncAttemptRef.current = true;
+      try {
+        const { error } = await supabase
+          .from('tong_sampah')
+          .upsert(pendingSyncBin, { onConflict: 'id' });
+        if (error) throw error;
+
+        if (!active) return;
+        setBins((currentBins) => {
+          const mappedBin = mapSupabaseBin(pendingSyncBin, currentBins);
+          return currentBins.some((bin) => bin.id === mappedBin.id)
+            ? currentBins.map((bin) =>
+                bin.id === mappedBin.id ? mappedBin : bin
+              )
+            : [...currentBins, mappedBin];
+        });
+        setPendingSyncBin((current) =>
+          current?.id === pendingSyncBin.id ? null : current
+        );
+        setWifiSetupError('');
+        setWifiSetupNotice(
+          `${pendingSyncBin.id} berhasil disimpan ke Supabase.`
+        );
+      } catch (error) {
+        if (active) {
+          setWifiSetupError(
+            `Sinkronisasi ${pendingSyncBin.id} akan dicoba lagi: ${formatError(error)}`
+          );
+        }
+      } finally {
+        pendingSyncAttemptRef.current = false;
+      }
+    };
+
+    void syncPendingBin();
+    const retryInterval = setInterval(syncPendingBin, 3000);
+    return () => {
+      active = false;
+      clearInterval(retryInterval);
+    };
+  }, [isAuthenticated, pendingSyncBin]);
 
   useEffect(() => {
     if (!supabase || !isAuthenticated) return undefined;
@@ -2407,6 +2602,51 @@ export default function App() {
         {/* Grid Kartu Menu Putih */}
         <ScrollView contentContainerStyle={styles.gridContainer}>
           <View style={styles.sensorCarouselSection}>
+            <View style={styles.sensorSelectorHeader}>
+              <Text style={styles.sensorSelectorTitle}>Live Sensor Preview</Text>
+              {bins.length > 1 ? (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.sensorSelectorPills}
+                >
+                  {bins.map((sensor, index) => (
+                    <TouchableOpacity
+                      key={sensor.id}
+                      style={[
+                        styles.sensorSelectorPill,
+                        index === selectedSensorIndex &&
+                          styles.sensorSelectorPillActive,
+                      ]}
+                      onPress={() => {
+                        activeSensorIndexRef.current = index;
+                        setActiveSensorIndex(index);
+                        sensorCarouselRef.current?.scrollTo({
+                          x: index * sensorCardWidth,
+                          animated: true,
+                        });
+                      }}
+                      activeOpacity={0.8}
+                      accessibilityRole="button"
+                      accessibilityState={{
+                        selected: index === selectedSensorIndex,
+                      }}
+                      accessibilityLabel={`Pantau ${sensor.id}`}
+                    >
+                      <Text
+                        style={[
+                          styles.sensorSelectorPillText,
+                          index === selectedSensorIndex &&
+                            styles.sensorSelectorPillTextActive,
+                        ]}
+                      >
+                        {sensor.id}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </ScrollView>
+              ) : null}
+            </View>
             <ScrollView
               ref={sensorCarouselRef}
               horizontal
@@ -2740,6 +2980,33 @@ export default function App() {
                     }
                   />
                 </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.sidebarMenuItem}
+                  onPress={() => {
+                    closeSidebar();
+                    openWifiSetup();
+                  }}
+                  activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Tambah atau setup Wi-Fi alat"
+                >
+                  <View style={[styles.sidebarIconBox, styles.wifiSetupIconBox]}>
+                    <Ionicons name="wifi-outline" size={20} color="#0A1D6E" />
+                  </View>
+                  <View style={styles.sidebarMenuText}>
+                    <Text style={styles.sidebarMenuTitle}>
+                      Tambah / Setup Wi-Fi Alat
+                    </Text>
+                    <Text style={styles.sidebarMenuSubtitle}>
+                      Daftarkan perangkat IoT baru
+                    </Text>
+                  </View>
+                  <Ionicons
+                    name="chevron-forward"
+                    size={17}
+                    color="#9AA6BD"
+                  />
+                </TouchableOpacity>
               </ScrollView>
 
               <View style={styles.sidebarFooter}>
@@ -2804,6 +3071,18 @@ export default function App() {
           >
             <Ionicons name="add-circle-outline" size={20} color="#FFFFFF" />
             <Text style={styles.addBinButtonText}>Tambah Tong Sampah</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.addBinButton, styles.wifiSetupListButton]}
+            onPress={openWifiSetup}
+            activeOpacity={0.85}
+            accessibilityRole="button"
+            accessibilityLabel="Tambah atau setup Wi-Fi alat"
+          >
+            <Ionicons name="wifi-outline" size={20} color="#FFFFFF" />
+            <Text style={styles.addBinButtonText}>
+              Tambah / Setup Wi-Fi Alat
+            </Text>
           </TouchableOpacity>
 
           {visibleBins.length === 0 ? (
@@ -3204,6 +3483,273 @@ export default function App() {
           )}
         </Animated.View>
       )}
+
+      <Modal
+        visible={isWifiSetupOpen}
+        animationType="slide"
+        onRequestClose={() => setIsWifiSetupOpen(false)}
+      >
+        <SafeAreaView style={styles.wifiSetupScreen}>
+          <StatusBar barStyle="light-content" backgroundColor="#0A1D6E" />
+          <View style={styles.wifiSetupHeader}>
+            <View style={styles.wifiSetupHeaderText}>
+              <Text style={styles.wifiSetupTitle}>Setup Wi-Fi Alat Baru</Text>
+              <Text style={styles.wifiSetupSubtitle}>
+                Panduan pendaftaran Wemos D1 Mini
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={styles.wifiSetupCloseButton}
+              onPress={() => setIsWifiSetupOpen(false)}
+              accessibilityRole="button"
+              accessibilityLabel="Tutup setup Wi-Fi"
+            >
+              <Ionicons name="close" size={23} color="#FFFFFF" />
+            </TouchableOpacity>
+          </View>
+
+          <ScrollView
+            contentContainerStyle={styles.wifiSetupScroll}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
+            <View style={styles.wifiSetupStepCard}>
+              <View style={styles.wifiSetupStepHeading}>
+                <View style={styles.wifiSetupStepNumber}>
+                  <Text style={styles.wifiSetupStepNumberText}>1</Text>
+                </View>
+                <Text style={styles.wifiSetupStepTitle}>
+                  Hubungkan ke Hotspot Alat
+                </Text>
+              </View>
+              <Text style={styles.wifiSetupBodyText}>
+                Buka pengaturan Wi-Fi HP, lalu sambungkan ke hotspot alat
+                bernama SmartTrash-Setup. Setelah terhubung, cek koneksi alat.
+              </Text>
+              <View style={styles.wifiSetupActionRow}>
+                <TouchableOpacity
+                  style={styles.wifiSetupSecondaryButton}
+                  onPress={openPhoneWifiSettings}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons
+                    name="settings-outline"
+                    size={17}
+                    color="#0A1D6E"
+                  />
+                  <Text style={styles.wifiSetupSecondaryButtonText}>
+                    Buka Pengaturan Wi-Fi HP
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.wifiSetupSecondaryButton}
+                  onPress={checkWifiDevice}
+                  disabled={isCheckingWifiDevice}
+                  activeOpacity={0.8}
+                >
+                  {isCheckingWifiDevice ? (
+                    <ActivityIndicator size="small" color="#0A1D6E" />
+                  ) : (
+                    <Ionicons
+                      name="refresh-outline"
+                      size={17}
+                      color="#0A1D6E"
+                    />
+                  )}
+                  <Text style={styles.wifiSetupSecondaryButtonText}>
+                    {isCheckingWifiDevice ? 'Memeriksa...' : 'Cek Koneksi Alat'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+              <View
+                style={[
+                  styles.wifiSetupStatusBadge,
+                  wifiDeviceStatus === 'connected'
+                    ? styles.wifiSetupStatusConnected
+                    : wifiDeviceStatus === 'checking'
+                      ? styles.wifiSetupStatusChecking
+                      : styles.wifiSetupStatusDisconnected,
+                ]}
+              >
+                <View
+                  style={[
+                    styles.wifiSetupStatusDot,
+                    wifiDeviceStatus === 'connected'
+                      ? styles.wifiSetupStatusDotConnected
+                      : styles.wifiSetupStatusDotDisconnected,
+                  ]}
+                />
+                <Text style={styles.wifiSetupStatusText}>
+                  {wifiDeviceStatus === 'connected'
+                    ? 'Alat Terdeteksi'
+                    : wifiDeviceStatus === 'checking'
+                      ? 'Memeriksa koneksi...'
+                      : 'Belum Terhubung'}
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.wifiSetupStepCard}>
+              <View style={styles.wifiSetupStepHeading}>
+                <View style={styles.wifiSetupStepNumber}>
+                  <Text style={styles.wifiSetupStepNumberText}>2</Text>
+                </View>
+                <Text style={styles.wifiSetupStepTitle}>
+                  Isi Identitas Tong & Wi-Fi Gedung
+                </Text>
+              </View>
+              <Text style={styles.wifiSetupFieldLabel}>ID Perangkat / Tong</Text>
+              {!hasLoadedBins ? (
+                <Text style={styles.wifiSetupLoadingBins}>
+                  Memuat daftar tong untuk menyarankan ID yang belum dipakai...
+                </Text>
+              ) : null}
+              <TextInput
+                style={styles.wifiSetupInput}
+                value={wifiBinId}
+                onChangeText={setWifiBinId}
+                placeholder="Contoh: tong_02"
+                placeholderTextColor="#8A94A6"
+                autoCapitalize="none"
+                maxLength={40}
+                editable={!isSendingWifiConfig}
+                accessibilityLabel="ID perangkat atau tong"
+              />
+              <Text style={styles.wifiSetupFieldLabel}>Lokasi Penempatan</Text>
+              <TextInput
+                style={styles.wifiSetupInput}
+                value={wifiBinLocation}
+                onChangeText={setWifiBinLocation}
+                placeholder="Contoh: Ruang Rapat Lt. 2"
+                placeholderTextColor="#8A94A6"
+                autoCapitalize="words"
+                maxLength={80}
+                editable={!isSendingWifiConfig}
+                accessibilityLabel="Lokasi penempatan tong"
+              />
+              <Text style={styles.wifiSetupFieldLabel}>Tinggi Tong (cm)</Text>
+              <TextInput
+                style={styles.wifiSetupInput}
+                value={wifiBinHeight}
+                onChangeText={setWifiBinHeight}
+                placeholder="60"
+                placeholderTextColor="#8A94A6"
+                keyboardType="decimal-pad"
+                maxLength={8}
+                editable={!isSendingWifiConfig}
+                accessibilityLabel="Tinggi tong dalam sentimeter"
+              />
+              <Text style={styles.wifiSetupFieldLabel}>Nama Wi-Fi (SSID)</Text>
+              <TextInput
+                style={styles.wifiSetupInput}
+                value={wifiSsid}
+                onChangeText={setWifiSsid}
+                placeholder="Wi-Fi gedung/kantor"
+                placeholderTextColor="#8A94A6"
+                autoCapitalize="none"
+                maxLength={100}
+                editable={!isSendingWifiConfig}
+                accessibilityLabel="Nama Wi-Fi gedung"
+              />
+              <Text style={styles.wifiSetupFieldLabel}>Password Wi-Fi</Text>
+              <View style={styles.wifiSetupPasswordRow}>
+                <TextInput
+                  style={styles.wifiSetupPasswordInput}
+                  value={wifiPassword}
+                  onChangeText={setWifiPassword}
+                  placeholder="Password Wi-Fi gedung/kantor"
+                  placeholderTextColor="#8A94A6"
+                  secureTextEntry={!isWifiPasswordVisible}
+                  autoCapitalize="none"
+                  maxLength={128}
+                  editable={!isSendingWifiConfig}
+                  accessibilityLabel="Password Wi-Fi gedung"
+                />
+                <TouchableOpacity
+                  style={styles.wifiSetupEyeButton}
+                  onPress={() =>
+                    setIsWifiPasswordVisible((visible) => !visible)
+                  }
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    isWifiPasswordVisible
+                      ? 'Sembunyikan password Wi-Fi'
+                      : 'Tampilkan password Wi-Fi'
+                  }
+                >
+                  <Ionicons
+                    name={
+                      isWifiPasswordVisible ? 'eye-off-outline' : 'eye-outline'
+                    }
+                    size={20}
+                    color="#0A1D6E"
+                  />
+                </TouchableOpacity>
+              </View>
+            </View>
+
+            <View style={styles.wifiSetupStepCard}>
+              <View style={styles.wifiSetupStepHeading}>
+                <View style={styles.wifiSetupStepNumber}>
+                  <Text style={styles.wifiSetupStepNumberText}>3</Text>
+                </View>
+                <Text style={styles.wifiSetupStepTitle}>
+                  Kirim & Simpan ke Supabase
+                </Text>
+              </View>
+              <Text style={styles.wifiSetupBodyText}>
+                Konfigurasi Wi-Fi dikirim ke alat. Setelah alat menerima data,
+                aplikasi akan mencoba menyimpan tong otomatis saat internet
+                tersedia kembali.
+              </Text>
+              {pendingSyncBin ? (
+                <View style={styles.wifiSetupQueueNotice}>
+                  <ActivityIndicator size="small" color="#0A1D6E" />
+                  <Text style={styles.wifiSetupQueueText}>
+                    Menunggu sinkronisasi {pendingSyncBin.id} ke Supabase...
+                  </Text>
+                </View>
+              ) : null}
+              {wifiSetupError ? (
+                <Text style={styles.wifiSetupError}>{wifiSetupError}</Text>
+              ) : null}
+              {wifiSetupNotice ? (
+                <Text style={styles.wifiSetupNotice}>{wifiSetupNotice}</Text>
+              ) : null}
+              <TouchableOpacity
+                style={[
+                  styles.wifiSetupSubmitButton,
+                  (isSendingWifiConfig ||
+                    wifiDeviceStatus !== 'connected' ||
+                    !hasLoadedBins ||
+                    Boolean(pendingSyncBin)) &&
+                    styles.wifiSetupSubmitButtonDisabled,
+                ]}
+                onPress={submitWifiSetup}
+                disabled={
+                  isSendingWifiConfig ||
+                  wifiDeviceStatus !== 'connected' ||
+                  !hasLoadedBins ||
+                  Boolean(pendingSyncBin)
+                }
+                activeOpacity={0.85}
+                accessibilityRole="button"
+              >
+                {isSendingWifiConfig ? (
+                  <ActivityIndicator size="small" color="#FFFFFF" />
+                ) : (
+                  <Ionicons name="cloud-upload-outline" size={19} color="#FFFFFF" />
+                )}
+                <Text style={styles.wifiSetupSubmitButtonText}>
+                  {isSendingWifiConfig
+                    ? 'Mengirim konfigurasi...'
+                    : 'Hubungkan & Daftarkan Alat'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </ScrollView>
+        </SafeAreaView>
+      </Modal>
 
       {isAuthenticated && !showStartupAnimation && (
         <View style={styles.bottomNavigationLayer} pointerEvents="box-none">
@@ -3691,6 +4237,41 @@ const styles = StyleSheet.create({
   sensorCarouselSection: {
     width: '100%',
     marginBottom: 8,
+  },
+  sensorSelectorHeader: {
+    marginBottom: 10,
+  },
+  sensorSelectorTitle: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+    marginBottom: 8,
+  },
+  sensorSelectorPills: {
+    alignItems: 'center',
+    paddingRight: 8,
+  },
+  sensorSelectorPill: {
+    minHeight: 32,
+    justifyContent: 'center',
+    paddingHorizontal: 14,
+    marginRight: 8,
+    borderRadius: 18,
+    backgroundColor: 'rgba(255,255,255,0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.28)',
+  },
+  sensorSelectorPillActive: {
+    backgroundColor: '#13B68A',
+    borderColor: '#13B68A',
+  },
+  sensorSelectorPillText: {
+    color: '#E2E9FF',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  sensorSelectorPillTextActive: {
+    color: '#FFFFFF',
   },
   sensorCarousel: {
     width: '100%',
@@ -4261,6 +4842,235 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     marginLeft: 8,
   },
+  wifiSetupListButton: {
+    marginTop: -4,
+  },
+  wifiSetupScreen: {
+    flex: 1,
+    backgroundColor: '#F3F6FC',
+  },
+  wifiSetupHeader: {
+    minHeight: 82,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 20,
+    paddingVertical: 14,
+    backgroundColor: '#0A1D6E',
+  },
+  wifiSetupHeaderText: {
+    flex: 1,
+  },
+  wifiSetupTitle: {
+    color: '#FFFFFF',
+    fontSize: 19,
+    fontWeight: '700',
+  },
+  wifiSetupSubtitle: {
+    color: '#C8D4FF',
+    fontSize: 12,
+    marginTop: 4,
+  },
+  wifiSetupCloseButton: {
+    width: 40,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: 10,
+    borderRadius: 20,
+    backgroundColor: 'rgba(255,255,255,0.14)',
+  },
+  wifiSetupScroll: {
+    padding: 16,
+    paddingBottom: 36,
+  },
+  wifiSetupStepCard: {
+    padding: 16,
+    marginBottom: 14,
+    borderRadius: 16,
+    backgroundColor: '#FFFFFF',
+    elevation: 2,
+    shadowColor: '#0A1D6E',
+    shadowOpacity: 0.08,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+  },
+  wifiSetupStepHeading: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  wifiSetupStepNumber: {
+    width: 28,
+    height: 28,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 9,
+    borderRadius: 14,
+    backgroundColor: '#0A1D6E',
+  },
+  wifiSetupStepNumberText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  wifiSetupStepTitle: {
+    flex: 1,
+    color: '#0A1D6E',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  wifiSetupBodyText: {
+    color: '#52617D',
+    fontSize: 13,
+    lineHeight: 19,
+    marginBottom: 12,
+  },
+  wifiSetupActionRow: {
+    gap: 8,
+  },
+  wifiSetupSecondaryButton: {
+    minHeight: 42,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    backgroundColor: '#EEF2FF',
+  },
+  wifiSetupSecondaryButtonText: {
+    color: '#0A1D6E',
+    fontSize: 12,
+    fontWeight: '600',
+    marginLeft: 7,
+  },
+  wifiSetupStatusBadge: {
+    alignSelf: 'flex-start',
+    minHeight: 28,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    marginTop: 12,
+    borderRadius: 14,
+  },
+  wifiSetupStatusConnected: {
+    backgroundColor: '#E4F6EC',
+  },
+  wifiSetupStatusChecking: {
+    backgroundColor: '#EEF2FF',
+  },
+  wifiSetupStatusDisconnected: {
+    backgroundColor: '#FFF1DF',
+  },
+  wifiSetupStatusDot: {
+    width: 7,
+    height: 7,
+    marginRight: 7,
+    borderRadius: 4,
+  },
+  wifiSetupStatusDotConnected: {
+    backgroundColor: '#38A169',
+  },
+  wifiSetupStatusDotDisconnected: {
+    backgroundColor: '#E98A21',
+  },
+  wifiSetupStatusText: {
+    color: '#31415D',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  wifiSetupFieldLabel: {
+    color: '#273653',
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 10,
+    marginBottom: 5,
+  },
+  wifiSetupLoadingBins: {
+    color: '#8A5A10',
+    fontSize: 11,
+    lineHeight: 16,
+    marginBottom: 6,
+  },
+  wifiSetupInput: {
+    minHeight: 46,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: '#DCE3F0',
+    borderRadius: 10,
+    backgroundColor: '#FFFFFF',
+    color: '#17233E',
+    fontSize: 14,
+  },
+  wifiSetupPasswordRow: {
+    minHeight: 46,
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: '#DCE3F0',
+    borderRadius: 10,
+    backgroundColor: '#FFFFFF',
+  },
+  wifiSetupPasswordInput: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 44,
+    paddingHorizontal: 12,
+    color: '#17233E',
+    fontSize: 14,
+  },
+  wifiSetupEyeButton: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  wifiSetupQueueNotice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 11,
+    marginBottom: 10,
+    borderRadius: 10,
+    backgroundColor: '#EEF2FF',
+  },
+  wifiSetupQueueText: {
+    flex: 1,
+    color: '#0A1D6E',
+    fontSize: 12,
+    fontWeight: '600',
+    marginLeft: 9,
+  },
+  wifiSetupError: {
+    color: '#B42318',
+    fontSize: 12,
+    lineHeight: 17,
+    marginBottom: 10,
+  },
+  wifiSetupNotice: {
+    color: '#157347',
+    fontSize: 12,
+    lineHeight: 17,
+    marginBottom: 10,
+  },
+  wifiSetupSubmitButton: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 4,
+    paddingHorizontal: 12,
+    borderRadius: 11,
+    backgroundColor: '#0A1D6E',
+  },
+  wifiSetupSubmitButtonDisabled: {
+    opacity: 0.55,
+  },
+  wifiSetupSubmitButtonText: {
+    color: '#FFFFFF',
+    fontSize: 13,
+    fontWeight: '700',
+    marginLeft: 8,
+  },
   binCard: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -4611,6 +5421,9 @@ const styles = StyleSheet.create({
   },
   sidebarReminderIconBox: {
     backgroundColor: '#FFF0EE',
+  },
+  wifiSetupIconBox: {
+    backgroundColor: '#EAF0FF',
   },
   sidebarMenuText: {
     flex: 1,

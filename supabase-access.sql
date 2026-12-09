@@ -1,21 +1,33 @@
 -- Run this in the Supabase SQL Editor.
 -- Enable email sign-ups and turn OFF Confirm email in Supabase Auth settings.
 
-alter table public.tong_sampah enable row level security;
+alter table public.tong_sampah disable row level security;
 alter table public.tong_sampah
   add column if not exists petugas text not null default 'Belum ditentukan';
 alter table public.tong_sampah
   add column if not exists jarak_cm numeric,
-  add column if not exists tinggi_tong_cm numeric;
+  add column if not exists tinggi_tong_cm numeric,
+  add column if not exists status_penuh boolean not null default false;
+alter table public.tong_sampah
+  drop column if exists tinggi_cm,
+  drop column if exists kapasitas_liter,
+  drop column if exists baterai,
+  drop column if exists ukuran_label;
 
 revoke all privileges on table public.tong_sampah from anon, authenticated, public;
 grant usage on schema public to authenticated;
 grant select on table public.tong_sampah to authenticated;
 grant insert, delete on table public.tong_sampah to authenticated;
-grant update (persentase, status_penuh, last_update, jarak_cm, tinggi_tong_cm)
-  on table public.tong_sampah
-  to authenticated;
-grant update (petugas)
+grant update (
+  id,
+  lokasi,
+  petugas,
+  persentase,
+  status_penuh,
+  last_update,
+  jarak_cm,
+  tinggi_tong_cm
+)
   on table public.tong_sampah
   to authenticated;
 
@@ -25,31 +37,6 @@ drop policy if exists "smarttrash_gmail_authenticated_select" on public.tong_sam
 drop policy if exists "smarttrash_gmail_authenticated_update" on public.tong_sampah;
 drop policy if exists "smarttrash_gmail_authenticated_insert" on public.tong_sampah;
 drop policy if exists "smarttrash_gmail_authenticated_delete" on public.tong_sampah;
-
-create policy "smarttrash_gmail_authenticated_select"
-  on public.tong_sampah
-  for select
-  to authenticated
-  using (lower(coalesce(auth.jwt() ->> 'email', '')) like '%@gmail.com');
-
-create policy "smarttrash_gmail_authenticated_update"
-  on public.tong_sampah
-  for update
-  to authenticated
-  using (lower(coalesce(auth.jwt() ->> 'email', '')) like '%@gmail.com')
-  with check (lower(coalesce(auth.jwt() ->> 'email', '')) like '%@gmail.com');
-
-create policy "smarttrash_gmail_authenticated_insert"
-  on public.tong_sampah
-  for insert
-  to authenticated
-  with check (lower(coalesce(auth.jwt() ->> 'email', '')) like '%@gmail.com');
-
-create policy "smarttrash_gmail_authenticated_delete"
-  on public.tong_sampah
-  for delete
-  to authenticated
-  using (lower(coalesce(auth.jwt() ->> 'email', '')) like '%@gmail.com');
 
 alter table public.petugas enable row level security;
 alter table public.petugas
