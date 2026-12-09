@@ -8,7 +8,16 @@
     "scheme": "smarttrashapp",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "icon": "./assets/expo.icon"
+      "icon": "./assets/expo.icon",
+      "infoPlist": {
+        "NSLocalNetworkUsageDescription": "SmartTrashApp menggunakan jaringan lokal untuk mengatur Wi-Fi perangkat Wemos.",
+        "NSBonjourServices": [
+          "_http._tcp"
+        ],
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        }
+      }
     },
     "android": {
       "usesCleartextTraffic": true,
