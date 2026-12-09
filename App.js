@@ -26,14 +26,15 @@ import * as Device from 'expo-device';
 import * as ImagePicker from 'expo-image-picker';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createClient } from '@supabase/supabase-js';
-import { WebView } from 'react-native-webview';
 
 const SUPABASE_URL = process.env.EXPO_PUBLIC_SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+const WIFI_ADMIN_PASSWORD = process.env.EXPO_PUBLIC_SMARTTRASH_ADMIN_PASSWORD || '';
 const DEFAULT_PETUGAS_SHIFT = 'Shift 1 - Pagi (07.00 - 15.00)';
-const WIFI_DEVICE_ID = 'tong_01';
 const WIFI_DEVICE_URL = 'http://smarttrashbin.local';
 const WIFI_PORTAL_URL = 'http://192.168.4.1';
+const WIFI_LAST_IP = '192.168.18.250';
+const WIFI_DEVICE_ADDRESSES_KEY = 'smarttrash.deviceWifiAddresses';
 const PETUGAS_SHIFT_OPTIONS = [
   DEFAULT_PETUGAS_SHIFT,
   'Shift 2 - Siang (15.00 - 23.00)',
@@ -62,17 +63,28 @@ function formatError(error) {
   return String(error);
 }
 
-function isValidIpv4Address(value) {
-  const octets = value.trim().split('.');
-  return (
-    octets.length === 4 &&
-    octets.every(
-      (octet) =>
-        /^\d{1,3}$/.test(octet) &&
-        Number(octet) >= 0 &&
-        Number(octet) <= 255
-    )
-  );
+function encodeBasicAuth(username, password) {
+  const value = `${username}:${password}`;
+  const encoded = unescape(encodeURIComponent(value));
+  let binary = '';
+  for (let index = 0; index < encoded.length; index += 1) {
+    binary += String.fromCharCode(encoded.charAt(index).charCodeAt(0));
+  }
+  const alphabet =
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  let output = '';
+  for (let index = 0; index < binary.length; index += 3) {
+    const first = binary.charCodeAt(index);
+    const second = index + 1 < binary.length ? binary.charCodeAt(index + 1) : 0;
+    const third = index + 2 < binary.length ? binary.charCodeAt(index + 2) : 0;
+    const block = (first << 16) | (second << 8) | third;
+    output +=
+    alphabet[(block >>> 18) & 63] +
+    alphabet[(block >>> 12) & 63] +
+    (index + 1 < binary.length ? alphabet[(block >>> 6) & 63] : '=') +
+    (index + 2 < binary.length ? alphabet[block & 63] : '=');
+  }
+  return output;
 }
 
 // Konfigurasi Handler Notifikasi agar muncul pop-up & suara
@@ -1345,12 +1357,21 @@ export default function App() {
   const [deleteBinError, setDeleteBinError] = useState('');
   const [reminderBinId, setReminderBinId] = useState(null);
   const [isWifiSetupOpen, setIsWifiSetupOpen] = useState(false);
-  const [wifiScreenMode, setWifiScreenMode] = useState('menu');
-  const [wifiWebViewUrl, setWifiWebViewUrl] = useState('');
-  const [wifiCurrentUrl, setWifiCurrentUrl] = useState('');
-  const [isWifiWebViewLoading, setIsWifiWebViewLoading] = useState(false);
-  const [wifiWebViewError, setWifiWebViewError] = useState('');
-  const [wifiFallbackIp, setWifiFallbackIp] = useState('');
+  const [wifiScreenMode, setWifiScreenMode] = useState('devices');
+  const [selectedWifiDeviceId, setSelectedWifiDeviceId] = useState('');
+  const [wifiDeviceAddresses, setWifiDeviceAddresses] = useState({});
+  const [wifiAddressInput, setWifiAddressInput] = useState('');
+  const [wifiBaseUrl, setWifiBaseUrl] = useState(WIFI_DEVICE_URL);
+  const [wifiDeviceInfo, setWifiDeviceInfo] = useState(null);
+  const [wifiStatus, setWifiStatus] = useState(null);
+  const [wifiNetworks, setWifiNetworks] = useState([]);
+  const [wifiSelectedSsid, setWifiSelectedSsid] = useState('');
+  const [wifiManualSsid, setWifiManualSsid] = useState('');
+  const [wifiRouterPassword, setWifiRouterPassword] = useState('');
+  const [wifiAdminPassword, setWifiAdminPassword] = useState(WIFI_ADMIN_PASSWORD);
+  const [wifiShowPassword, setWifiShowPassword] = useState(false);
+  const [wifiLoading, setWifiLoading] = useState('');
+  const [wifiError, setWifiError] = useState('');
   const [wifiConnectionStatus, setWifiConnectionStatus] = useState('idle');
   const sidebarWidth = Math.min(screenWidth * 0.9, 380);
   const notifiedBinsRef = useRef({}); // Mencegah spam notifikasi berulang untuk tong yang sama
@@ -1363,7 +1384,8 @@ export default function App() {
   const dashboardScale = useRef(new Animated.Value(1)).current;
   const dashboardScrimOpacity = useRef(new Animated.Value(0)).current;
   const selectedPetugasIdRef = useRef(null);
-  const wifiConfigAttemptRef = useRef({ status: 'idle', baseline: null });
+  const wifiConfigAttemptRef = useRef({});
+  const selectedWifiDeviceIdRef = useRef('');
   const isSidebarClosingRef = useRef(false);
   const isClosingSubScreenRef = useRef(false);
   const isAuthenticated = Boolean(authSession);
@@ -1371,120 +1393,316 @@ export default function App() {
     currentScreen === 'Reminder' ||
     currentScreen === 'Profile' ||
     isSubScreenClosing;
-  const wifiDeviceBin = bins.find((bin) => bin.id === WIFI_DEVICE_ID);
+  const selectedWifiDevice = bins.find((bin) => bin.id === selectedWifiDeviceId);
+  const wifiDeviceBin = selectedWifiDevice;
   const wifiDeviceLastUpdate = wifiDeviceBin?.lastUpdate ?? null;
 
   const openWifiSetup = () => {
-    setWifiScreenMode('menu');
-    setWifiWebViewUrl('');
-    setWifiCurrentUrl('');
-    setWifiFallbackIp('');
-    setWifiWebViewError('');
+    selectedWifiDeviceIdRef.current = '';
+    setSelectedWifiDeviceId('');
+    setWifiScreenMode('devices');
+    setWifiError('');
+    setWifiLoading('');
+    setWifiStatus(null);
     setIsWifiSetupOpen(true);
   };
 
   const resetWifiStatusTracking = () => {
-    wifiConfigAttemptRef.current = { status: 'idle', baseline: null };
+    if (selectedWifiDeviceId) {
+      wifiConfigAttemptRef.current[selectedWifiDeviceId] = {
+        status: 'idle',
+        baseline: null,
+      };
+    }
     setWifiConnectionStatus('idle');
   };
 
   const beginWifiStatusTracking = () => {
-    if (!wifiDeviceBin) {
-      wifiConfigAttemptRef.current = { status: 'idle', baseline: null };
+    if (!selectedWifiDevice) {
+      if (selectedWifiDeviceId) {
+        wifiConfigAttemptRef.current[selectedWifiDeviceId] = {
+          status: 'idle',
+          baseline: null,
+        };
+      }
       setWifiConnectionStatus('idle');
       return;
     }
-    wifiConfigAttemptRef.current = {
+    wifiConfigAttemptRef.current[selectedWifiDeviceId] = {
       status: 'waiting',
       baseline: wifiDeviceLastUpdate,
     };
     setWifiConnectionStatus('waiting');
   };
 
-  const openWifiGuide = () => {
-    resetWifiStatusTracking();
-    setWifiWebViewError('');
-    setWifiScreenMode('guide');
+  const requestWifiApi = async (baseUrl, path, options = {}) => {
+    if (!wifiAdminPassword.trim()) {
+      throw new Error('Masukkan password autentikasi admin firmware.');
+    }
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    try {
+      const response = await fetch(`${baseUrl}${path}`, {
+        ...options,
+        headers: {
+          Authorization: `Basic ${encodeBasicAuth('admin', wifiAdminPassword)}`,
+          'Content-Type': 'application/json',
+          'X-Setup-Request': '1',
+          ...(options.headers || {}),
+        },
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      let data = null;
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = { message: text };
+        }
+      }
+      if (!response.ok) {
+        throw new Error(data?.error || data?.message || `HTTP ${response.status}`);
+      }
+      return data || {};
+    } finally {
+      clearTimeout(timeoutId);
+    }
   };
 
-  const openDeviceSettings = () => {
-    resetWifiStatusTracking();
-    setWifiWebViewError('');
-    setWifiWebViewUrl(WIFI_DEVICE_URL);
-    setWifiCurrentUrl(WIFI_DEVICE_URL);
-    setWifiScreenMode('device');
+  const loadWifiDeviceInfo = async (
+    baseUrl = wifiBaseUrl,
+    deviceId = selectedWifiDeviceId
+  ) => {
+    setWifiLoading('info');
+    setWifiError('');
+    let lastError = null;
+    const candidates = [
+      baseUrl,
+      ...(deviceId === 'tong_01' ? [`http://${WIFI_LAST_IP}`] : []),
+    ].filter((url, index, urls) => urls.indexOf(url) === index);
+    for (const candidate of candidates) {
+      try {
+        const [info, status] = await Promise.all([
+          requestWifiApi(candidate, '/api/device/info'),
+          requestWifiApi(candidate, '/api/wifi/status'),
+        ]);
+        if (String(info.device_id || '') !== deviceId) {
+          throw new Error(
+            `Alamat ini merespons sebagai ${info.device_id || 'perangkat tidak dikenal'}, bukan ${deviceId}.`
+          );
+        }
+        if (selectedWifiDeviceIdRef.current !== deviceId) return;
+        setWifiBaseUrl(candidate);
+        setWifiDeviceInfo(info);
+        setWifiStatus(status);
+        setWifiLoading('');
+        return;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (selectedWifiDeviceIdRef.current !== deviceId) return;
+    setWifiLoading('');
+    setWifiError(
+      lastError
+        ? `Perangkat ${deviceId} tidak dapat diverifikasi: ${formatError(lastError)}`
+        : 'Alamat perangkat belum tersedia.'
+    );
   };
 
-  const openConfigPortal = () => {
-    resetWifiStatusTracking();
-    setWifiWebViewError('');
-    setWifiWebViewUrl(WIFI_PORTAL_URL);
-    setWifiCurrentUrl(WIFI_PORTAL_URL);
-    setWifiScreenMode('portal');
+  const selectWifiDevice = async (bin) => {
+    const deviceId = String(bin.id);
+    selectedWifiDeviceIdRef.current = deviceId;
+    setSelectedWifiDeviceId(deviceId);
+    setWifiScreenMode('menu');
+    setWifiError('');
+    setWifiStatus(null);
+    setWifiDeviceInfo(null);
+    setWifiNetworks([]);
+    setWifiRouterPassword('');
+    setWifiSelectedSsid('');
+    setWifiManualSsid('');
+    wifiConfigAttemptRef.current[deviceId] = {
+      status: 'idle',
+      baseline: null,
+    };
+    setWifiConnectionStatus('idle');
+    try {
+      const storedAddresses = await AsyncStorage.getItem(WIFI_DEVICE_ADDRESSES_KEY);
+      const parsedAddresses = storedAddresses ? JSON.parse(storedAddresses) : {};
+      const rowAddress =
+        bin.device_url || bin.wifi_url || bin.ip_address || bin.ip_address_local;
+      const address =
+        parsedAddresses[deviceId] ||
+        (rowAddress
+          ? String(rowAddress).startsWith('http')
+            ? String(rowAddress)
+            : `http://${rowAddress}`
+          : WIFI_DEVICE_URL);
+      setWifiDeviceAddresses(parsedAddresses);
+      setWifiAddressInput(address);
+      setWifiBaseUrl(address);
+      await loadWifiDeviceInfo(address, deviceId);
+    } catch (error) {
+      setWifiError(`Gagal membaca alamat perangkat: ${formatError(error)}`);
+    }
   };
 
-  const confirmWifiSaved = () => {
-    if (!wifiDeviceBin) {
-      setWifiWebViewError(
-        `${WIFI_DEVICE_ID} belum tersedia di Supabase; status tidak dapat diverifikasi.`
-      );
+  const saveWifiDeviceAddress = async () => {
+    const address = wifiAddressInput.trim().replace(/\/+$/, '');
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(address);
+    } catch {
+      setWifiError('Masukkan alamat perangkat yang valid, misalnya http://192.168.1.50.');
       return;
     }
+    if (parsedUrl.protocol !== 'http:' || parsedUrl.pathname !== '/') {
+      setWifiError('Alamat perangkat harus berupa alamat HTTP lokal tanpa path.');
+      return;
+    }
+    const nextAddresses = { ...wifiDeviceAddresses, [selectedWifiDeviceId]: address };
+    try {
+      await AsyncStorage.setItem(WIFI_DEVICE_ADDRESSES_KEY, JSON.stringify(nextAddresses));
+      setWifiDeviceAddresses(nextAddresses);
+      setWifiBaseUrl(address);
+      await loadWifiDeviceInfo(address, selectedWifiDeviceId);
+    } catch (error) {
+      setWifiError(`Alamat perangkat tidak dapat disimpan: ${formatError(error)}`);
+    }
+  };
+
+  const beginWifiHotspotSetup = async () => {
+    resetWifiStatusTracking();
+    setWifiError('');
+    setWifiLoading('setup');
+    try {
+      const info = await requestWifiApi(wifiBaseUrl, '/api/device/info');
+      if (String(info.device_id || '') !== selectedWifiDeviceId) {
+        throw new Error(`Perangkat yang ditemukan bukan ${selectedWifiDeviceId}.`);
+      }
+      await requestWifiApi(wifiBaseUrl, '/api/wifi/setup', { method: 'POST', body: '{}' });
+      setWifiBaseUrl(WIFI_PORTAL_URL);
+      setWifiScreenMode('configure');
+      setWifiLoading('');
+      await scanWifiNetworks(WIFI_PORTAL_URL);
+    } catch (error) {
+      setWifiLoading('');
+      setWifiError(`Gagal mengaktifkan hotspot: ${formatError(error)}`);
+    }
+  };
+
+  const scanWifiNetworks = async (baseUrl = wifiBaseUrl) => {
+    setWifiLoading('scan');
+    setWifiError('');
+    try {
+      const info = await requestWifiApi(baseUrl, '/api/device/info');
+      if (String(info.device_id || '') !== selectedWifiDeviceId) {
+        throw new Error(`Hotspot yang ditemukan bukan ${selectedWifiDeviceId}.`);
+      }
+      const data = await requestWifiApi(baseUrl, '/api/wifi/scan');
+      if (data.device_id && String(data.device_id) !== selectedWifiDeviceId) {
+        throw new Error(`Hasil scan berasal dari perangkat ${data.device_id}.`);
+      }
+      setWifiNetworks(Array.isArray(data.networks) ? data.networks : []);
+      setWifiStatus(data);
+      setWifiLoading('');
+    } catch (error) {
+      setWifiLoading('');
+      setWifiError(`Pemindaian jaringan gagal: ${formatError(error)}. Sambungkan HP ke SmartTrashBin-Setup lalu coba lagi.`);
+    }
+  };
+
+  const verifyWifiConnection = async (ssid, operationId) => {
     beginWifiStatusTracking();
-    setWifiWebViewError('');
+    const candidates = [
+      WIFI_PORTAL_URL,
+      wifiDeviceAddresses[selectedWifiDeviceId],
+      wifiAddressInput.trim(),
+      WIFI_DEVICE_URL,
+      ...(selectedWifiDeviceId === 'tong_01' ? [`http://${WIFI_LAST_IP}`] : []),
+    ].filter((url, index, urls) => url && urls.indexOf(url) === index);
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      for (const candidate of candidates) {
+        try {
+          const info = await requestWifiApi(candidate, '/api/device/info');
+          if (String(info.device_id || '') !== selectedWifiDeviceId) continue;
+          const status = await requestWifiApi(candidate, '/api/wifi/status');
+          const connected = status.connected === true;
+          const ssidMatches = !ssid || status.ssid === ssid;
+          const operationMatches =
+            !operationId || status.operation_id === operationId;
+          if (
+            connected &&
+            ssidMatches &&
+            operationMatches &&
+            (status.connection_status === undefined ||
+              String(status.connection_status).toLowerCase() === 'connected')
+          ) {
+            setWifiStatus(status);
+            setWifiConnectionStatus('waiting');
+            if (!wifiDeviceBin) {
+              setWifiError(`Perangkat terhubung, tetapi data ${selectedWifiDeviceId} tidak tersedia di Supabase.`);
+            } else {
+              setWifiError('');
+            }
+            return;
+          }
+        } catch {
+          // Continue through the reconnection window.
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+    }
+    setWifiConnectionStatus('failed');
+    setWifiError('Perangkat belum terverifikasi terhubung. Sambungkan kembali HP ke jaringan internet, lalu periksa status atau coba lagi.');
   };
 
-  const applyWifiFallbackIp = () => {
-    const ipAddress = wifiFallbackIp.trim();
-    if (!isValidIpv4Address(ipAddress)) {
-      setWifiWebViewError('Masukkan alamat IPv4 Wemos yang valid.');
+  const connectWifiNetwork = async () => {
+    const ssid = (wifiSelectedSsid || wifiManualSsid).trim();
+    if (!ssid) {
+      setWifiError('Pilih SSID atau masukkan nama jaringan secara manual.');
       return;
     }
-    const url = `http://${ipAddress}`;
-    setWifiWebViewError('');
-    setWifiWebViewUrl(url);
-    setWifiCurrentUrl(url);
-    setWifiScreenMode('device');
+    if (!wifiRouterPassword) {
+      setWifiError('Masukkan password jaringan Wi-Fi router.');
+      return;
+    }
+    setWifiLoading('connect');
+    setWifiError('');
+    setWifiConnectionStatus('waiting');
+    try {
+      const info = await requestWifiApi(WIFI_PORTAL_URL, '/api/device/info');
+      if (String(info.device_id || '') !== selectedWifiDeviceId) {
+        throw new Error(
+          `Hotspot yang terhubung bukan perangkat ${selectedWifiDeviceId}.`
+        );
+      }
+      const response = await requestWifiApi(WIFI_PORTAL_URL, '/api/wifi/connect', {
+        method: 'POST',
+        body: JSON.stringify({ ssid, password: wifiRouterPassword }),
+      });
+      setWifiRouterPassword('');
+      setWifiLoading('');
+      const operationId =
+        response.operation_id ?? response.operationId ?? response.id ?? null;
+      await verifyWifiConnection(ssid, operationId);
+    } catch (error) {
+      setWifiLoading('');
+      setWifiConnectionStatus('failed');
+      setWifiError(`Permintaan koneksi gagal: ${formatError(error)}`);
+    }
   };
 
   const openWifiSettings = async () => {
     try {
       await Linking.openSettings();
     } catch (error) {
-      setWifiWebViewError(
+      setWifiError(
         `Pengaturan Wi-Fi HP tidak dapat dibuka: ${formatError(error)}`
       );
     }
-  };
-
-  const openWifiInBrowser = async () => {
-    const url = wifiCurrentUrl || wifiWebViewUrl;
-    if (!url) return;
-    try {
-      await Linking.openURL(url);
-    } catch (error) {
-      setWifiWebViewError(
-        `Browser HP tidak dapat membuka alamat perangkat: ${formatError(error)}`
-      );
-    }
-  };
-
-  const handleWifiWebViewError = (event) => {
-    setIsWifiWebViewLoading(false);
-    const description = event.nativeEvent?.description;
-    setWifiWebViewError(
-      `Alamat perangkat tidak dapat dimuat${description ? `: ${description}` : '.'} Coba periksa koneksi lokal atau masukkan IP Wemos.`
-    );
-  };
-
-  const handleWifiWebViewHttpError = (event) => {
-    setIsWifiWebViewLoading(false);
-    const { statusCode, url } = event.nativeEvent;
-    setWifiWebViewError(
-      statusCode === 401 || statusCode === 403
-        ? `Autentikasi Digest pada ${url} tidak berhasil di WebView. Coba tombol "Buka di Browser HP".`
-        : `Perangkat mengembalikan HTTP ${statusCode} pada ${url}.`
-    );
   };
 
   useEffect(() => {
@@ -2019,8 +2237,9 @@ export default function App() {
             return;
           }
 
-          if (String(payload.new.id) === WIFI_DEVICE_ID) {
-            const attempt = wifiConfigAttemptRef.current;
+          const updatedDeviceId = String(payload.new.id);
+          if (wifiConfigAttemptRef.current[updatedDeviceId]) {
+            const attempt = wifiConfigAttemptRef.current[updatedDeviceId];
             const hasLastUpdate = Object.prototype.hasOwnProperty.call(
               payload.new,
               'last_update'
@@ -2031,11 +2250,13 @@ export default function App() {
               hasLastUpdate &&
               newLastUpdate !== attempt.baseline
             ) {
-              wifiConfigAttemptRef.current = {
+              wifiConfigAttemptRef.current[updatedDeviceId] = {
                 status: 'verified',
                 baseline: attempt.baseline,
               };
-              setWifiConnectionStatus('verified');
+              if (updatedDeviceId === selectedWifiDeviceIdRef.current) {
+                setWifiConnectionStatus('verified');
+              }
             }
           }
 
@@ -2962,7 +3183,7 @@ export default function App() {
                   }}
                   activeOpacity={0.8}
                   accessibilityRole="button"
-                  accessibilityLabel="Pengaturan Wi-Fi perangkat tong_01"
+                  accessibilityLabel="Pengaturan Wi-Fi per perangkat"
                 >
                   <View style={[styles.sidebarIconBox, styles.wifiSetupIconBox]}>
                     <Ionicons name="wifi-outline" size={20} color="#0A1D6E" />
@@ -2972,7 +3193,7 @@ export default function App() {
                       Pengaturan Wi-Fi
                     </Text>
                     <Text style={styles.sidebarMenuSubtitle}>
-                      Atur Wi-Fi perangkat tong_01
+                      Atur Wi-Fi setiap perangkat
                     </Text>
                   </View>
                   <Ionicons
@@ -3051,7 +3272,7 @@ export default function App() {
             onPress={openWifiSetup}
             activeOpacity={0.85}
             accessibilityRole="button"
-            accessibilityLabel="Pengaturan Wi-Fi perangkat tong_01"
+            accessibilityLabel="Pengaturan Wi-Fi per perangkat"
           >
             <Ionicons name="wifi-outline" size={20} color="#FFFFFF" />
             <Text style={styles.addBinButtonText}>
@@ -3469,7 +3690,9 @@ export default function App() {
             <View style={styles.wifiSetupHeaderText}>
               <Text style={styles.wifiSetupTitle}>Pengaturan Wi-Fi</Text>
               <Text style={styles.wifiSetupSubtitle}>
-                Perangkat {WIFI_DEVICE_ID}
+                {wifiScreenMode === 'devices'
+                  ? 'Pilih perangkat yang ingin dikonfigurasi'
+                  : `Perangkat ${selectedWifiDeviceId}`}
               </Text>
             </View>
             <TouchableOpacity
@@ -3483,60 +3706,168 @@ export default function App() {
           </View>
 
           <View style={styles.wifiConnectionSummary}>
-            <View style={styles.wifiConnectionSummaryHeading}>
-              <Ionicons name="wifi-outline" size={20} color="#0A1D6E" />
+            {wifiScreenMode !== 'devices' ? (
+              <>
+                <View style={styles.wifiConnectionSummaryHeading}>
+                  <Ionicons name="wifi-outline" size={20} color="#0A1D6E" />
+                  <Text style={styles.wifiConnectionSummaryTitle}>
+                    Status Koneksi {selectedWifiDeviceId}
+                  </Text>
+                </View>
+                <Text
+                  style={[
+                    styles.wifiConnectionSummaryStatus,
+                    wifiConnectionStatus === 'verified' &&
+                      styles.wifiConnectionSummaryStatusVerified,
+                    wifiConnectionStatus === 'waiting' &&
+                      styles.wifiConnectionSummaryStatusWaiting,
+                  ]}
+                >
+                  {!hasLoadedBins
+                    ? 'Memuat status dari Supabase...'
+                    : !wifiDeviceBin
+                      ? `${selectedWifiDeviceId} tidak ditemukan di Supabase`
+                      : wifiConnectionStatus === 'verified'
+                        ? 'Berhasil Terhubung — monitoring Supabase aktif'
+                        : wifiConnectionStatus === 'waiting'
+                          ? 'Terhubung ke Wi-Fi; menunggu last_update Supabase...'
+                          : 'Belum memulai verifikasi konfigurasi'}
+                </Text>
+                <Text style={styles.wifiConnectionSummaryLastUpdate}>
+                  last_update: {wifiDeviceLastUpdate === null ? 'Belum ada data' : String(wifiDeviceLastUpdate)}
+                </Text>
+                {connectionStatus !== 'connected' ? (
+                  <Text style={styles.wifiSetupError}>
+                    Realtime Supabase belum tersambung; status perangkat belum dapat diverifikasi.
+                  </Text>
+                ) : null}
+              </>
+            ) : (
               <Text style={styles.wifiConnectionSummaryTitle}>
-                Status Koneksi {WIFI_DEVICE_ID}
+                {bins.length} perangkat terdaftar
               </Text>
-            </View>
-            <Text
-              style={[
-                styles.wifiConnectionSummaryStatus,
-                wifiConnectionStatus === 'verified' &&
-                  styles.wifiConnectionSummaryStatusVerified,
-                wifiConnectionStatus === 'waiting' &&
-                  styles.wifiConnectionSummaryStatusWaiting,
-              ]}
-            >
-              {!hasLoadedBins
-                ? 'Memuat status dari Supabase...'
-                : !wifiDeviceBin
-                  ? `${WIFI_DEVICE_ID} belum terdaftar di Supabase`
-                  : wifiConnectionStatus === 'verified'
-                    ? 'Berhasil Terhubung — pembaruan baru terdeteksi'
-                    : wifiConnectionStatus === 'waiting'
-                      ? 'Menunggu perubahan last_update dari perangkat...'
-                      : 'Belum memulai verifikasi konfigurasi'}
-            </Text>
-            <Text style={styles.wifiConnectionSummaryLastUpdate}>
-              last_update:{' '}
-              {wifiDeviceLastUpdate === null
-                ? 'Belum ada data'
-                : String(wifiDeviceLastUpdate)}
-            </Text>
-            {connectionStatus !== 'connected' ? (
-              <Text style={styles.wifiSetupError}>
-                Realtime Supabase belum tersambung; status perangkat belum dapat
-                diverifikasi.
-              </Text>
-            ) : null}
+            )}
           </View>
 
           <View style={styles.wifiSetupContent}>
-            {wifiScreenMode === 'menu' ? (
+            {wifiScreenMode === 'devices' ? (
               <ScrollView
                 contentContainerStyle={styles.wifiSetupScroll}
                 showsVerticalScrollIndicator={false}
               >
+                {bins.length === 0 ? (
+                  <View style={styles.wifiSetupCard}>
+                    <Text style={styles.wifiSetupInfo}>
+                      {hasLoadedBins
+                        ? 'Belum ada perangkat tong terdaftar di Supabase.'
+                        : 'Memuat daftar perangkat...'}
+                    </Text>
+                  </View>
+                ) : (
+                  bins.map((bin) => (
+                    <TouchableOpacity
+                      key={bin.id}
+                      style={styles.wifiDeviceButton}
+                      onPress={() => selectWifiDevice(bin)}
+                      activeOpacity={0.85}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Atur Wi-Fi ${bin.id}`}
+                    >
+                      <View style={styles.wifiDeviceIcon}>
+                        <Ionicons name="wifi-outline" size={21} color="#0A1D6E" />
+                      </View>
+                      <View style={styles.wifiDeviceDetails}>
+                        <Text style={styles.wifiDeviceName}>{bin.id}</Text>
+                        <Text style={styles.wifiDeviceLocation}>{bin.lokasi}</Text>
+                      </View>
+                      <Ionicons name="chevron-forward" size={19} color="#73809A" />
+                    </TouchableOpacity>
+                  ))
+                )}
+              </ScrollView>
+            ) : wifiScreenMode === 'menu' ? (
+              <ScrollView
+                contentContainerStyle={styles.wifiSetupScroll}
+                showsVerticalScrollIndicator={false}
+              >
+                <View style={styles.wifiSetupCard}>
+                  <Text style={styles.wifiSetupCardTitle}>Informasi Perangkat</Text>
+                  <Text style={styles.wifiSetupInfo}>
+                    Device ID: {wifiDeviceInfo?.device_id || selectedWifiDeviceId}
+                  </Text>
+                  <Text style={styles.wifiSetupInfo}>
+                    API: v{wifiDeviceInfo?.api_version ?? 1} | Alamat: {wifiBaseUrl}
+                  </Text>
+                  {wifiStatus ? (
+                    <>
+                      <Text style={styles.wifiSetupInfo}>
+                        SSID aktif: {wifiStatus.ssid || wifiStatus.active_ssid || 'Belum terhubung'}
+                      </Text>
+                      <Text style={styles.wifiSetupInfo}>
+                        IP: {wifiStatus.ip || wifiStatus.ip_address || 'Tidak tersedia'}
+                      </Text>
+                      <Text style={styles.wifiSetupInfo}>
+                        RSSI: {wifiStatus.rssi ?? 'Tidak tersedia'}
+                      </Text>
+                    </>
+                  ) : null}
+                  {wifiLoading === 'info' ? (
+                    <ActivityIndicator size="small" color="#0A1D6E" />
+                  ) : null}
+                </View>
+
+                <View style={styles.wifiMenuAdminCard}>
+                  <Text style={styles.wifiSetupCardTitle}>Alamat Perangkat</Text>
+                  <TextInput
+                    style={styles.wifiFormInput}
+                    value={wifiAddressInput}
+                    onChangeText={setWifiAddressInput}
+                    placeholder="http://192.168.1.50"
+                    placeholderTextColor="#8A94A6"
+                    autoCapitalize="none"
+                    keyboardType="url"
+                    accessibilityLabel={`Alamat lokal ${selectedWifiDeviceId}`}
+                  />
+                  <TouchableOpacity
+                    style={styles.wifiPrimaryButton}
+                    onPress={saveWifiDeviceAddress}
+                    activeOpacity={0.85}
+                    accessibilityRole="button"
+                    disabled={wifiLoading === 'info'}
+                  >
+                    <Text style={styles.wifiPrimaryButtonText}>
+                      {wifiLoading === 'info' ? 'Memeriksa Alamat...' : 'Simpan & Periksa Perangkat'}
+                    </Text>
+                  </TouchableOpacity>
+                  <Text style={styles.wifiSetupInfo}>
+                    Alamat disimpan lokal per perangkat. Pastikan Device ID API cocok sebelum mengubah jaringan.
+                  </Text>
+                </View>
+
+                <View style={styles.wifiMenuAdminCard}>
+                  <Text style={styles.wifiSetupCardTitle}>Autentikasi Firmware</Text>
+                  <TextInput
+                    style={styles.wifiFormInput}
+                    value={wifiAdminPassword}
+                    onChangeText={setWifiAdminPassword}
+                    placeholder="Password admin firmware"
+                    placeholderTextColor="#8A94A6"
+                    secureTextEntry={!wifiShowPassword}
+                    autoCapitalize="none"
+                    accessibilityLabel="Password autentikasi admin firmware"
+                  />
+                </View>
+
                 <TouchableOpacity
                   style={styles.wifiMenuButton}
-                  onPress={openWifiGuide}
+                  onPress={beginWifiHotspotSetup}
                   activeOpacity={0.85}
                   accessibilityRole="button"
+                  disabled={wifiLoading === 'setup'}
                 >
                   <Ionicons name="wifi-outline" size={21} color="#0A1D6E" />
                   <Text style={styles.wifiMenuButtonText}>
-                    Hubungkan / Ganti Wi-Fi
+                    {wifiLoading === 'setup' ? 'Mengaktifkan Hotspot...' : 'Ganti Jaringan Wi-Fi'}
                   </Text>
                 </TouchableOpacity>
                 <TouchableOpacity
@@ -3555,31 +3886,33 @@ export default function App() {
                   </Text>
                 </TouchableOpacity>
                 <Text style={styles.wifiSetupInfo}>
-                  Portal Wi-Fi aktif maksimal 180 detik. Jika koneksi terputus,
-                  perangkat mencoba menyambung ulang setiap 30 detik.
+                  Setelah hotspot aktif, sambungkan HP ke SmartTrashBin-Setup.
+                  Password router tidak disimpan ke Supabase atau log aplikasi.
                 </Text>
-                {wifiWebViewError ? (
-                  <Text style={styles.wifiSetupError}>{wifiWebViewError}</Text>
+                {wifiError ? (
+                  <Text style={styles.wifiSetupError}>{wifiError}</Text>
                 ) : null}
+                <TouchableOpacity
+                  style={styles.wifiBackButton}
+                  onPress={() => setWifiScreenMode('devices')}
+                  activeOpacity={0.85}
+                  accessibilityRole="button"
+                >
+                  <Text style={styles.wifiBackButtonText}>Pilih Perangkat Lain</Text>
+                </TouchableOpacity>
               </ScrollView>
-            ) : wifiScreenMode === 'guide' ? (
+            ) : (
               <ScrollView
                 contentContainerStyle={styles.wifiSetupScroll}
                 showsVerticalScrollIndicator={false}
               >
                 <View style={styles.wifiSetupCard}>
                   <Text style={styles.wifiSetupCardTitle}>
-                    Hubungkan atau ganti jaringan Wi-Fi
+                    Pilih Jaringan Wi-Fi
                   </Text>
                   <Text style={styles.wifiSetupInfo}>
-                    Untuk menghubungkan alat, sambungkan HP ke hotspot{' '}
-                    <Text style={styles.wifiSetupEmphasis}>
-                      SmartTrashBin-Setup
-                    </Text>
-                    , lalu buka portal konfigurasi. Jika alat sudah tersambung
-                    dan ingin mengganti jaringan, buka halaman perangkat Wemos
-                    terlebih dahulu, tekan Ganti Jaringan, lalu sambungkan HP
-                    ke hotspot yang muncul.
+                    Sambungkan HP ke <Text style={styles.wifiSetupEmphasis}>SmartTrashBin-Setup</Text>,
+                    lalu pindai jaringan dari API perangkat.
                   </Text>
                   <TouchableOpacity
                     style={styles.wifiMenuButton}
@@ -3598,184 +3931,111 @@ export default function App() {
                   </TouchableOpacity>
                   <TouchableOpacity
                     style={styles.wifiMenuButton}
-                    onPress={openDeviceSettings}
+                    onPress={() => scanWifiNetworks(WIFI_PORTAL_URL)}
                     activeOpacity={0.85}
                     accessibilityRole="button"
+                    disabled={wifiLoading === 'scan'}
                   >
                     <Ionicons
-                      name="swap-horizontal-outline"
+                      name="refresh-outline"
                       size={20}
                       color="#0A1D6E"
                     />
                     <Text style={styles.wifiMenuButtonText}>
-                      Buka Halaman Perangkat
+                      {wifiLoading === 'scan' ? 'Memindai...' : 'Pindai Jaringan'}
                     </Text>
                   </TouchableOpacity>
+                </View>
+
+                {wifiNetworks.map((network) => (
+                  <TouchableOpacity
+                    key={`${network.ssid}-${network.rssi}`}
+                    style={[
+                      styles.wifiNetworkButton,
+                      wifiSelectedSsid === network.ssid && styles.wifiNetworkButtonSelected,
+                    ]}
+                    onPress={() => {
+                      setWifiSelectedSsid(network.ssid || '');
+                      setWifiManualSsid('');
+                    }}
+                    activeOpacity={0.85}
+                  >
+                    <Ionicons
+                      name={network.secured ? 'lock-closed-outline' : 'wifi-outline'}
+                      size={18}
+                      color="#0A1D6E"
+                    />
+                    <Text style={styles.wifiNetworkName}>{network.ssid || '(SSID tersembunyi)'}</Text>
+                    <Text style={styles.wifiNetworkRssi}>{network.rssi} dBm</Text>
+                  </TouchableOpacity>
+                ))}
+
+                <View style={styles.wifiSetupCard}>
+                  <Text style={styles.wifiSetupCardTitle}>Detail Koneksi</Text>
+                  <TextInput
+                    style={styles.wifiFormInput}
+                    value={wifiManualSsid}
+                    onChangeText={(value) => {
+                      setWifiManualSsid(value);
+                      if (value) setWifiSelectedSsid('');
+                    }}
+                    placeholder="SSID manual"
+                    placeholderTextColor="#8A94A6"
+                    autoCapitalize="none"
+                    accessibilityLabel="SSID manual"
+                  />
+                  <View style={styles.wifiPasswordRow}>
+                    <TextInput
+                      style={[styles.wifiFormInput, styles.wifiPasswordInput]}
+                      value={wifiRouterPassword}
+                      onChangeText={setWifiRouterPassword}
+                      placeholder="Password Wi-Fi router"
+                      placeholderTextColor="#8A94A6"
+                      secureTextEntry={!wifiShowPassword}
+                      autoCapitalize="none"
+                      accessibilityLabel="Password Wi-Fi router"
+                    />
+                    <TouchableOpacity
+                      style={styles.wifiPasswordToggle}
+                      onPress={() => setWifiShowPassword((visible) => !visible)}
+                      accessibilityRole="button"
+                    >
+                      <Ionicons
+                        name={wifiShowPassword ? 'eye-off-outline' : 'eye-outline'}
+                        size={20}
+                        color="#0A1D6E"
+                      />
+                    </TouchableOpacity>
+                  </View>
                   <TouchableOpacity
                     style={styles.wifiPrimaryButton}
-                    onPress={openConfigPortal}
+                    onPress={connectWifiNetwork}
                     activeOpacity={0.85}
                     accessibilityRole="button"
+                    disabled={wifiLoading === 'connect'}
                   >
-                    <Text style={styles.wifiPrimaryButtonText}>
-                      Buka Portal 192.168.4.1
-                    </Text>
+                    {wifiLoading === 'connect' ? (
+                      <ActivityIndicator size="small" color="#FFFFFF" />
+                    ) : (
+                      <Text style={styles.wifiPrimaryButtonText}>Simpan & Hubungkan</Text>
+                    )}
                   </TouchableOpacity>
-                  <Text style={styles.wifiSetupInfo}>
-                    Di portal, pilih jaringan dan simpan. Untuk perubahan
-                    jaringan, sambungkan HP ke SmartTrashBin-Setup sebelum
-                    membuka portal. Portal aktif maksimal 180 detik dan
-                    perangkat mencoba ulang koneksi setiap 30 detik.
-                  </Text>
                 </View>
+
+                {wifiError ? (
+                  <Text style={styles.wifiSetupError}>{wifiError}</Text>
+                ) : null}
                 <TouchableOpacity
                   style={styles.wifiBackButton}
                   onPress={() => setWifiScreenMode('menu')}
                   activeOpacity={0.85}
                   accessibilityRole="button"
-                  accessibilityLabel="Kembali ke menu Pengaturan Wi-Fi"
                 >
                   <Text style={styles.wifiBackButtonText}>
                     Kembali ke Pengaturan Wi-Fi
                   </Text>
                 </TouchableOpacity>
               </ScrollView>
-            ) : (
-              <View style={styles.wifiWebViewContainer}>
-                <View style={styles.wifiWebViewHeader}>
-                  <Text style={styles.wifiWebViewTitle}>
-                    {wifiScreenMode === 'portal'
-                      ? 'Portal Konfigurasi Wemos'
-                      : 'Pengaturan tong_01'}
-                  </Text>
-                  <TouchableOpacity
-                    style={styles.wifiBrowserButton}
-                    onPress={openWifiInBrowser}
-                    activeOpacity={0.85}
-                    accessibilityRole="button"
-                  >
-                    <Ionicons
-                      name="open-outline"
-                      size={16}
-                      color="#0A1D6E"
-                    />
-                    <Text style={styles.wifiBrowserButtonText}>
-                      Buka di Browser HP
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-                {wifiScreenMode === 'device' ? (
-                  <View style={styles.wifiFallbackIpRow}>
-                    <TextInput
-                      style={styles.wifiFallbackIpInput}
-                      value={wifiFallbackIp}
-                      onChangeText={setWifiFallbackIp}
-                      onSubmitEditing={applyWifiFallbackIp}
-                      placeholder="IP lokal Wemos (mis. 192.168.1.50)"
-                      placeholderTextColor="#8A94A6"
-                      keyboardType="decimal-pad"
-                      autoCapitalize="none"
-                      maxLength={15}
-                      returnKeyType="go"
-                      accessibilityLabel="Alamat IP lokal Wemos"
-                    />
-                    <TouchableOpacity
-                      style={styles.wifiFallbackIpButton}
-                      onPress={applyWifiFallbackIp}
-                      activeOpacity={0.85}
-                      accessibilityRole="button"
-                    >
-                      <Text style={styles.wifiFallbackIpButtonText}>
-                        Gunakan IP
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
-                ) : null}
-                {wifiWebViewError ? (
-                  <Text style={styles.wifiSetupError}>{wifiWebViewError}</Text>
-                ) : null}
-                <View style={styles.wifiWebViewFrame}>
-                  <WebView
-                    key={wifiWebViewUrl}
-                    source={{ uri: wifiWebViewUrl }}
-                    originWhitelist={['http://*', 'https://*']}
-                    javaScriptEnabled
-                    domStorageEnabled
-                    mixedContentMode="always"
-                    startInLoadingState
-                    renderLoading={() => (
-                      <View style={styles.wifiWebViewLoading}>
-                        <ActivityIndicator size="large" color="#0A1D6E" />
-                        <Text style={styles.wifiSetupInfo}>
-                          Memuat halaman perangkat...
-                        </Text>
-                      </View>
-                    )}
-                    onLoadStart={() => {
-                      setIsWifiWebViewLoading(true);
-                      setWifiWebViewError('');
-                    }}
-                    onLoadEnd={() => setIsWifiWebViewLoading(false)}
-                    onError={handleWifiWebViewError}
-                    onHttpError={handleWifiWebViewHttpError}
-                    onNavigationStateChange={({ url }) => {
-                      if (url) setWifiCurrentUrl(url);
-                    }}
-                  />
-                  {isWifiWebViewLoading ? (
-                    <View style={styles.wifiWebViewLoadingOverlay}>
-                      <ActivityIndicator size="small" color="#0A1D6E" />
-                    </View>
-                  ) : null}
-                </View>
-                {wifiScreenMode === 'device' ? (
-                  <>
-                    <Text style={styles.wifiSetupInfo}>
-                      Setelah menekan Ganti Jaringan di halaman Wemos,
-                      sambungkan HP ke hotspot SmartTrashBin-Setup.
-                    </Text>
-                    <TouchableOpacity
-                      style={styles.wifiPrimaryButton}
-                      onPress={openConfigPortal}
-                      activeOpacity={0.85}
-                      accessibilityRole="button"
-                    >
-                      <Text style={styles.wifiPrimaryButtonText}>
-                        Lanjut ke Portal 192.168.4.1
-                      </Text>
-                    </TouchableOpacity>
-                  </>
-                ) : null}
-                {wifiScreenMode === 'portal' ? (
-                  <>
-                    <Text style={styles.wifiSetupInfo}>
-                      Setelah menekan Simpan di portal, tekan tombol di bawah.
-                      Status baru dianggap berhasil jika last_update berubah
-                      lewat Realtime Supabase.
-                    </Text>
-                    <TouchableOpacity
-                      style={styles.wifiPrimaryButton}
-                      onPress={confirmWifiSaved}
-                      activeOpacity={0.85}
-                      accessibilityRole="button"
-                    >
-                      <Text style={styles.wifiPrimaryButtonText}>
-                        Saya Sudah Menyimpan Wi-Fi
-                      </Text>
-                    </TouchableOpacity>
-                  </>
-                ) : null}
-                <TouchableOpacity
-                  style={styles.wifiBackButton}
-                  onPress={() => setWifiScreenMode('menu')}
-                  activeOpacity={0.85}
-                  accessibilityRole="button"
-                >
-                  <Text style={styles.wifiBackButtonText}>
-                    Kembali ke Pengaturan Wi-Fi
-                  </Text>
-                </TouchableOpacity>
-              </View>
             )}
           </View>
 
@@ -4964,6 +5224,39 @@ const styles = StyleSheet.create({
     padding: 16,
     paddingBottom: 20,
   },
+  wifiDeviceButton: {
+    minHeight: 68,
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 13,
+    marginBottom: 10,
+    borderWidth: 1,
+    borderColor: '#DCE3F0',
+    borderRadius: 13,
+    backgroundColor: '#FFFFFF',
+  },
+  wifiDeviceIcon: {
+    width: 40,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 12,
+    backgroundColor: '#E8EEFF',
+  },
+  wifiDeviceDetails: {
+    flex: 1,
+    marginLeft: 11,
+  },
+  wifiDeviceName: {
+    color: '#0A1D6E',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  wifiDeviceLocation: {
+    marginTop: 3,
+    color: '#6E7A94',
+    fontSize: 11,
+  },
   wifiSetupCard: {
     padding: 16,
     borderRadius: 16,
@@ -4979,6 +5272,66 @@ const styles = StyleSheet.create({
     color: '#0A1D6E',
     fontSize: 15,
     fontWeight: '700',
+  },
+  wifiMenuAdminCard: {
+    padding: 14,
+    marginBottom: 10,
+    borderRadius: 13,
+    backgroundColor: '#FFFFFF',
+    borderWidth: 1,
+    borderColor: '#DCE3F0',
+  },
+  wifiFormInput: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: '#DCE3F0',
+    borderRadius: 9,
+    backgroundColor: '#FFFFFF',
+    color: '#17233E',
+    fontSize: 13,
+  },
+  wifiPasswordRow: {
+    position: 'relative',
+    marginTop: 10,
+  },
+  wifiPasswordInput: {
+    paddingRight: 48,
+  },
+  wifiPasswordToggle: {
+    position: 'absolute',
+    right: 4,
+    top: 4,
+    width: 36,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  wifiNetworkButton: {
+    minHeight: 48,
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 8,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: '#DCE3F0',
+    borderRadius: 10,
+    backgroundColor: '#FFFFFF',
+  },
+  wifiNetworkButtonSelected: {
+    borderColor: '#0A1D6E',
+    backgroundColor: '#EEF2FF',
+  },
+  wifiNetworkName: {
+    flex: 1,
+    marginLeft: 8,
+    color: '#17233E',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  wifiNetworkRssi: {
+    color: '#6E7A94',
+    fontSize: 11,
   },
   wifiSetupEmphasis: {
     color: '#0A1D6E',
@@ -5028,95 +5381,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 17,
     marginVertical: 6,
-  },
-  wifiWebViewContainer: {
-    flex: 1,
-    paddingHorizontal: 12,
-    paddingTop: 8,
-    paddingBottom: 8,
-  },
-  wifiWebViewHeader: {
-    minHeight: 42,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  wifiWebViewTitle: {
-    flex: 1,
-    color: '#0A1D6E',
-    fontSize: 14,
-    fontWeight: '700',
-  },
-  wifiBrowserButton: {
-    minHeight: 36,
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 9,
-    borderRadius: 9,
-    backgroundColor: '#E8EEFF',
-  },
-  wifiBrowserButtonText: {
-    marginLeft: 5,
-    color: '#0A1D6E',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  wifiFallbackIpRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginVertical: 6,
-  },
-  wifiFallbackIpInput: {
-    flex: 1,
-    minHeight: 42,
-    paddingHorizontal: 10,
-    borderWidth: 1,
-    borderColor: '#DCE3F0',
-    borderRadius: 9,
-    backgroundColor: '#FFFFFF',
-    color: '#17233E',
-    fontSize: 12,
-  },
-  wifiFallbackIpButton: {
-    minHeight: 42,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 11,
-    marginLeft: 7,
-    borderRadius: 9,
-    backgroundColor: '#E8EEFF',
-  },
-  wifiFallbackIpButtonText: {
-    color: '#0A1D6E',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  wifiWebViewFrame: {
-    flex: 1,
-    minHeight: 180,
-    marginTop: 4,
-    overflow: 'hidden',
-    borderWidth: 1,
-    borderColor: '#DCE3F0',
-    borderRadius: 10,
-    backgroundColor: '#FFFFFF',
-  },
-  wifiWebViewLoading: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 14,
-    backgroundColor: '#FFFFFF',
-  },
-  wifiWebViewLoadingOverlay: {
-    position: 'absolute',
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: 'rgba(255,255,255,0.45)',
   },
   wifiBackButton: {
     minHeight: 40,

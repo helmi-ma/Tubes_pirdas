@@ -48,7 +48,8 @@
           "image": "./assets/images/smarttrash-logo-transparent.png",
           "imageWidth": 180
         }
-      ]
+      ],
+      "expo-secure-store"
     ],
     "experiments": {
       "typedRoutes": true,
