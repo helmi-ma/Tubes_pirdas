@@ -35,6 +35,8 @@ const WIFI_DEVICE_URL = 'http://smarttrashbin.local';
 const WIFI_PORTAL_URL = 'http://192.168.4.1';
 const WIFI_LAST_IP = '192.168.18.250';
 const WIFI_DEVICE_ADDRESSES_KEY = 'smarttrash.deviceWifiAddresses';
+const WIFI_STATUS_POLL_INTERVAL_MS = 1000;
+const WIFI_STATUS_POLL_TIMEOUT_MS = 60000;
 const PETUGAS_SHIFT_OPTIONS = [
   DEFAULT_PETUGAS_SHIFT,
   'Shift 2 - Siang (15.00 - 23.00)',
@@ -1373,6 +1375,7 @@ export default function App() {
   const [wifiLoading, setWifiLoading] = useState('');
   const [wifiError, setWifiError] = useState('');
   const [wifiConnectionStatus, setWifiConnectionStatus] = useState('idle');
+  const [monitoringStatus, setMonitoringStatus] = useState('waiting');
   const sidebarWidth = Math.min(screenWidth * 0.9, 380);
   const notifiedBinsRef = useRef({}); // Mencegah spam notifikasi berulang untuk tong yang sama
   const newBinDepthInputRef = useRef(null);
@@ -1384,7 +1387,9 @@ export default function App() {
   const dashboardScale = useRef(new Animated.Value(1)).current;
   const dashboardScrimOpacity = useRef(new Animated.Value(0)).current;
   const selectedPetugasIdRef = useRef(null);
-  const wifiConfigAttemptRef = useRef({});
+  const wifiPollControllerRef = useRef(null);
+  const wifiConnectionInProgressRef = useRef(false);
+  const wifiConnectionAttemptRef = useRef(0);
   const selectedWifiDeviceIdRef = useRef('');
   const isSidebarClosingRef = useRef(false);
   const isClosingSubScreenRef = useRef(false);
@@ -1398,6 +1403,7 @@ export default function App() {
   const wifiDeviceLastUpdate = wifiDeviceBin?.lastUpdate ?? null;
 
   const openWifiSetup = () => {
+    wifiConnectionAttemptRef.current += 1;
     selectedWifiDeviceIdRef.current = '';
     setSelectedWifiDeviceId('');
     setWifiScreenMode('devices');
@@ -1407,43 +1413,39 @@ export default function App() {
     setIsWifiSetupOpen(true);
   };
 
-  const resetWifiStatusTracking = () => {
-    if (selectedWifiDeviceId) {
-      wifiConfigAttemptRef.current[selectedWifiDeviceId] = {
-        status: 'idle',
-        baseline: null,
-      };
-    }
-    setWifiConnectionStatus('idle');
+  const stopWifiStatusPolling = () => {
+    wifiPollControllerRef.current?.abort();
+    wifiPollControllerRef.current = null;
   };
 
-  const beginWifiStatusTracking = () => {
-    if (!selectedWifiDevice) {
-      if (selectedWifiDeviceId) {
-        wifiConfigAttemptRef.current[selectedWifiDeviceId] = {
-          status: 'idle',
-          baseline: null,
-        };
-      }
-      setWifiConnectionStatus('idle');
-      return;
-    }
-    wifiConfigAttemptRef.current[selectedWifiDeviceId] = {
-      status: 'waiting',
-      baseline: wifiDeviceLastUpdate,
-    };
-    setWifiConnectionStatus('waiting');
+  const closeWifiSetup = () => {
+    wifiConnectionAttemptRef.current += 1;
+    stopWifiStatusPolling();
+    wifiConnectionInProgressRef.current = false;
+    setWifiLoading('');
+    setIsWifiSetupOpen(false);
+  };
+
+  const resetWifiStatusTracking = () => {
+    stopWifiStatusPolling();
+    setWifiConnectionStatus('idle');
   };
 
   const requestWifiApi = async (baseUrl, path, options = {}) => {
     if (!wifiAdminPassword.trim()) {
       throw new Error('Masukkan password autentikasi admin firmware.');
     }
+    const { timeoutMs = 8000, signal: externalSignal, ...fetchOptions } = options;
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    const abortRequest = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener('abort', abortRequest, { once: true });
+    }
     try {
       const response = await fetch(`${baseUrl}${path}`, {
-        ...options,
+        ...fetchOptions,
         headers: {
           Authorization: `Basic ${encodeBasicAuth('admin', wifiAdminPassword)}`,
           'Content-Type': 'application/json',
@@ -1467,6 +1469,7 @@ export default function App() {
       return data || {};
     } finally {
       clearTimeout(timeoutId);
+      externalSignal?.removeEventListener('abort', abortRequest);
     }
   };
 
@@ -1496,6 +1499,11 @@ export default function App() {
         setWifiBaseUrl(candidate);
         setWifiDeviceInfo(info);
         setWifiStatus(status);
+        setWifiConnectionStatus(
+          status.connected === true && status.connection_status === 'connected'
+            ? 'connected'
+            : 'idle'
+        );
         setWifiLoading('');
         return;
       } catch (error) {
@@ -1512,6 +1520,7 @@ export default function App() {
   };
 
   const selectWifiDevice = async (bin) => {
+    wifiConnectionAttemptRef.current += 1;
     const deviceId = String(bin.id);
     selectedWifiDeviceIdRef.current = deviceId;
     setSelectedWifiDeviceId(deviceId);
@@ -1523,10 +1532,8 @@ export default function App() {
     setWifiRouterPassword('');
     setWifiSelectedSsid('');
     setWifiManualSsid('');
-    wifiConfigAttemptRef.current[deviceId] = {
-      status: 'idle',
-      baseline: null,
-    };
+    stopWifiStatusPolling();
+    wifiConnectionInProgressRef.current = false;
     setWifiConnectionStatus('idle');
     try {
       const storedAddresses = await AsyncStorage.getItem(WIFI_DEVICE_ADDRESSES_KEY);
@@ -1614,52 +1621,79 @@ export default function App() {
     }
   };
 
-  const verifyWifiConnection = async (ssid, operationId) => {
-    beginWifiStatusTracking();
-    const candidates = [
-      WIFI_PORTAL_URL,
-      wifiDeviceAddresses[selectedWifiDeviceId],
-      wifiAddressInput.trim(),
-      WIFI_DEVICE_URL,
-      ...(selectedWifiDeviceId === 'tong_01' ? [`http://${WIFI_LAST_IP}`] : []),
-    ].filter((url, index, urls) => url && urls.indexOf(url) === index);
-    for (let attempt = 0; attempt < 12; attempt += 1) {
-      for (const candidate of candidates) {
-        try {
-          const info = await requestWifiApi(candidate, '/api/device/info');
-          if (String(info.device_id || '') !== selectedWifiDeviceId) continue;
-          const status = await requestWifiApi(candidate, '/api/wifi/status');
-          const connected = status.connected === true;
-          const ssidMatches = !ssid || status.ssid === ssid;
-          const operationMatches =
-            !operationId || status.operation_id === operationId;
-          if (
-            connected &&
-            ssidMatches &&
-            operationMatches &&
-            (status.connection_status === undefined ||
-              String(status.connection_status).toLowerCase() === 'connected')
-          ) {
-            setWifiStatus(status);
-            setWifiConnectionStatus('waiting');
-            if (!wifiDeviceBin) {
-              setWifiError(`Perangkat terhubung, tetapi data ${selectedWifiDeviceId} tidak tersedia di Supabase.`);
-            } else {
-              setWifiError('');
-            }
-            return;
+  const verifyWifiConnection = async (ssid, operationId, controller) => {
+    const deadline = Date.now() + WIFI_STATUS_POLL_TIMEOUT_MS;
+    const { signal } = controller;
+    while (!signal.aborted && Date.now() < deadline) {
+      const requestStartedAt = Date.now();
+      try {
+        const status = await requestWifiApi(
+          WIFI_PORTAL_URL,
+          '/api/wifi/status',
+          {
+            timeoutMs: Math.max(1, Math.min(2500, deadline - Date.now())),
+            signal,
           }
-        } catch {
-          // Continue through the reconnection window.
+        );
+        if (signal.aborted) return;
+        if (Date.now() >= deadline) break;
+        if (
+          status.connection_status === 'failed' &&
+          status.operation_id === operationId
+        ) {
+          setWifiStatus(status);
+          setWifiConnectionStatus('failed');
+          setWifiError(
+            'Perangkat gagal terhubung ke jaringan. Periksa password dan coba lagi.'
+          );
+          return;
         }
+        if (
+          status.connected === true &&
+          status.connection_status === 'connected' &&
+          status.ssid === ssid &&
+          status.operation_id === operationId
+        ) {
+          setWifiStatus(status);
+          setWifiConnectionStatus('connected');
+          setWifiError('');
+          Alert.alert(
+            'Wi-Fi Berhasil Terhubung',
+            `Perangkat terhubung ke ${ssid}.`
+          );
+          return;
+        }
+      } catch {
+        if (signal.aborted) return;
       }
-      await new Promise((resolve) => setTimeout(resolve, 3000));
+
+      const waitMs = Math.max(
+        0,
+        WIFI_STATUS_POLL_INTERVAL_MS - (Date.now() - requestStartedAt)
+      );
+      if (waitMs > 0) {
+        await new Promise((resolve) => {
+          const finishWait = () => {
+            clearTimeout(timeoutId);
+            signal.removeEventListener('abort', finishWait);
+            resolve();
+          };
+          const timeoutId = setTimeout(finishWait, waitMs);
+          signal.addEventListener('abort', finishWait, { once: true });
+        });
+      }
     }
-    setWifiConnectionStatus('failed');
-    setWifiError('Perangkat belum terverifikasi terhubung. Sambungkan kembali HP ke jaringan internet, lalu periksa status atau coba lagi.');
+
+    if (!signal.aborted) {
+      setWifiConnectionStatus('timeout');
+      setWifiError(
+        'Status koneksi belum terverifikasi setelah 60 detik. Ini belum tentu berarti password salah; periksa jaringan HP dan status perangkat, lalu coba lagi.'
+      );
+    }
   };
 
   const connectWifiNetwork = async () => {
+    if (wifiConnectionInProgressRef.current) return;
     const ssid = (wifiSelectedSsid || wifiManualSsid).trim();
     if (!ssid) {
       setWifiError('Pilih SSID atau masukkan nama jaringan secara manual.');
@@ -1669,11 +1703,14 @@ export default function App() {
       setWifiError('Masukkan password jaringan Wi-Fi router.');
       return;
     }
+    const attemptId = ++wifiConnectionAttemptRef.current;
+    wifiConnectionInProgressRef.current = true;
     setWifiLoading('connect');
     setWifiError('');
-    setWifiConnectionStatus('waiting');
+    setWifiConnectionStatus('connecting');
     try {
       const info = await requestWifiApi(WIFI_PORTAL_URL, '/api/device/info');
+      if (wifiConnectionAttemptRef.current !== attemptId) return;
       if (String(info.device_id || '') !== selectedWifiDeviceId) {
         throw new Error(
           `Hotspot yang terhubung bukan perangkat ${selectedWifiDeviceId}.`
@@ -1683,17 +1720,39 @@ export default function App() {
         method: 'POST',
         body: JSON.stringify({ ssid, password: wifiRouterPassword }),
       });
+      if (wifiConnectionAttemptRef.current !== attemptId) return;
       setWifiRouterPassword('');
-      setWifiLoading('');
-      const operationId =
-        response.operation_id ?? response.operationId ?? response.id ?? null;
-      await verifyWifiConnection(ssid, operationId);
+      const operationId = response.operation_id;
+      if (response.success !== true || operationId === undefined || operationId === null) {
+        throw new Error('Respons perangkat tidak menyertakan operation_id yang valid.');
+      }
+      const controller = new AbortController();
+      wifiPollControllerRef.current = controller;
+      await verifyWifiConnection(ssid, operationId, controller);
     } catch (error) {
-      setWifiLoading('');
+      if (wifiConnectionAttemptRef.current !== attemptId) return;
+      if (wifiPollControllerRef.current?.signal.aborted) return;
       setWifiConnectionStatus('failed');
       setWifiError(`Permintaan koneksi gagal: ${formatError(error)}`);
+    } finally {
+      if (wifiConnectionAttemptRef.current === attemptId) {
+        wifiConnectionInProgressRef.current = false;
+        if (!wifiPollControllerRef.current?.signal.aborted) {
+          wifiPollControllerRef.current = null;
+        }
+        setWifiLoading('');
+      }
     }
   };
+
+  useEffect(
+    () => () => {
+      wifiConnectionAttemptRef.current += 1;
+      wifiConnectionInProgressRef.current = false;
+      stopWifiStatusPolling();
+    },
+    []
+  );
 
   const openWifiSettings = async () => {
     try {
@@ -2193,8 +2252,10 @@ export default function App() {
     let active = true;
     let isSubscribed = false;
     let fetchFailed = false;
+    let hasReceivedSupabaseData = false;
     setHasLoadedBins(false);
     setConnectionStatus('connecting');
+    setMonitoringStatus('waiting');
 
     const loadBins = async () => {
       try {
@@ -2207,17 +2268,20 @@ export default function App() {
         if (error) throw error;
 
         fetchFailed = false;
+        hasReceivedSupabaseData = true;
         setHasLoadedBins(true);
         setBins((currentBins) =>
           (data || []).map((row) => mapSupabaseBin(row, currentBins))
         );
         setConnectionError('');
         setConnectionStatus(isSubscribed ? 'connected' : 'connecting');
+        setMonitoringStatus(isSubscribed ? 'online' : 'waiting');
       } catch (error) {
         if (!active) return;
         fetchFailed = true;
         setConnectionStatus('error');
         setConnectionError(formatError(error));
+        setMonitoringStatus('offline');
       }
     };
 
@@ -2228,6 +2292,8 @@ export default function App() {
         { event: '*', schema: 'public', table: 'tong_sampah' },
         (payload) => {
           if (!active) return;
+          hasReceivedSupabaseData = true;
+          setMonitoringStatus(isSubscribed ? 'online' : 'waiting');
 
           if (payload.eventType === 'DELETE') {
             const deletedId = String(payload.old.id);
@@ -2235,29 +2301,6 @@ export default function App() {
               currentBins.filter((bin) => bin.id !== deletedId)
             );
             return;
-          }
-
-          const updatedDeviceId = String(payload.new.id);
-          if (wifiConfigAttemptRef.current[updatedDeviceId]) {
-            const attempt = wifiConfigAttemptRef.current[updatedDeviceId];
-            const hasLastUpdate = Object.prototype.hasOwnProperty.call(
-              payload.new,
-              'last_update'
-            );
-            const newLastUpdate = payload.new.last_update;
-            if (
-              attempt.status === 'waiting' &&
-              hasLastUpdate &&
-              newLastUpdate !== attempt.baseline
-            ) {
-              wifiConfigAttemptRef.current[updatedDeviceId] = {
-                status: 'verified',
-                baseline: attempt.baseline,
-              };
-              if (updatedDeviceId === selectedWifiDeviceIdRef.current) {
-                setWifiConnectionStatus('verified');
-              }
-            }
           }
 
           const updatedBin = mapSupabaseBin(payload.new);
@@ -2276,12 +2319,16 @@ export default function App() {
 
         if (status === 'SUBSCRIBED') {
           isSubscribed = true;
+          setMonitoringStatus(
+            hasReceivedSupabaseData ? 'online' : fetchFailed ? 'offline' : 'waiting'
+          );
           if (!fetchFailed) {
             setConnectionStatus('connected');
             setConnectionError('');
           }
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
           setConnectionStatus('error');
+          setMonitoringStatus('offline');
           setConnectionError(
             error && error.message
               ? error.message
@@ -3682,7 +3729,7 @@ export default function App() {
       <Modal
         visible={isWifiSetupOpen}
         animationType="slide"
-        onRequestClose={() => setIsWifiSetupOpen(false)}
+        onRequestClose={closeWifiSetup}
       >
         <SafeAreaView style={styles.wifiSetupScreen}>
           <StatusBar barStyle="light-content" backgroundColor="#0A1D6E" />
@@ -3697,7 +3744,7 @@ export default function App() {
             </View>
             <TouchableOpacity
               style={styles.wifiSetupCloseButton}
-              onPress={() => setIsWifiSetupOpen(false)}
+              onPress={closeWifiSetup}
               accessibilityRole="button"
               accessibilityLabel="Kembali ke halaman monitoring"
             >
@@ -3717,28 +3764,37 @@ export default function App() {
                 <Text
                   style={[
                     styles.wifiConnectionSummaryStatus,
-                    wifiConnectionStatus === 'verified' &&
+                    wifiConnectionStatus === 'connected' &&
                       styles.wifiConnectionSummaryStatusVerified,
-                    wifiConnectionStatus === 'waiting' &&
+                    (wifiConnectionStatus === 'connecting' ||
+                      wifiConnectionStatus === 'timeout') &&
                       styles.wifiConnectionSummaryStatusWaiting,
                   ]}
                 >
-                  {!hasLoadedBins
-                    ? 'Memuat status dari Supabase...'
-                    : !wifiDeviceBin
-                      ? `${selectedWifiDeviceId} tidak ditemukan di Supabase`
-                      : wifiConnectionStatus === 'verified'
-                        ? 'Berhasil Terhubung — monitoring Supabase aktif'
-                        : wifiConnectionStatus === 'waiting'
-                          ? 'Terhubung ke Wi-Fi; menunggu last_update Supabase...'
-                          : 'Belum memulai verifikasi konfigurasi'}
+                  {wifiConnectionStatus === 'connected'
+                    ? `Wi-Fi berhasil terhubung ke ${wifiStatus?.ssid || wifiSelectedSsid || wifiManualSsid}.`
+                    : wifiConnectionStatus === 'connecting'
+                      ? 'Menghubungkan perangkat ke jaringan Wi-Fi...'
+                      : wifiConnectionStatus === 'failed'
+                        ? 'Koneksi Wi-Fi gagal. Periksa password atau status perangkat.'
+                        : wifiConnectionStatus === 'timeout'
+                          ? 'Status koneksi belum terverifikasi; password belum tentu salah.'
+                          : 'Belum memulai verifikasi koneksi Wi-Fi.'}
+                </Text>
+                <Text style={styles.wifiConnectionSummaryLastUpdate}>
+                  Monitoring Supabase:{' '}
+                  {monitoringStatus === 'online'
+                    ? 'Online — data terbaru diterima'
+                    : monitoringStatus === 'offline'
+                      ? 'Offline — menunggu jaringan internet'
+                      : 'Menunggu data terbaru'}
                 </Text>
                 <Text style={styles.wifiConnectionSummaryLastUpdate}>
                   last_update: {wifiDeviceLastUpdate === null ? 'Belum ada data' : String(wifiDeviceLastUpdate)}
                 </Text>
-                {connectionStatus !== 'connected' ? (
+                {monitoringStatus === 'offline' ? (
                   <Text style={styles.wifiSetupError}>
-                    Realtime Supabase belum tersambung; status perangkat belum dapat diverifikasi.
+                    Realtime Supabase belum tersambung; status Wi-Fi tetap mengikuti REST API perangkat.
                   </Text>
                 ) : null}
               </>
@@ -4041,7 +4097,7 @@ export default function App() {
 
           <TouchableOpacity
             style={styles.wifiMonitoringButton}
-            onPress={() => setIsWifiSetupOpen(false)}
+            onPress={closeWifiSetup}
             activeOpacity={0.85}
             accessibilityRole="button"
           >
